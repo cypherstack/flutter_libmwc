@@ -236,7 +236,9 @@ class _SlatepackDemoViewState extends State<SlatepackDemoView>
         _finalizeResult = res;
       });
       if (res.success) {
-        _showSuccessSnackBar('Finalized slatepack and posted transaction');
+        _showSuccessSnackBar(res.posted
+            ? 'Finalized slatepack and posted transaction'
+            : 'Finalized slatepack, but posting the transaction failed');
       } else {
         _showErrorDialog(res.error ?? 'Failed to finalize slatepack');
       }
