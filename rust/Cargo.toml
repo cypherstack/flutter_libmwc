@@ -30,12 +30,12 @@ mwc_keychain = { git = "https://github.com/cypherstack/mwc-node", subdir = "keyc
 mwc_util = { git = "https://github.com/cypherstack/mwc-node", subdir = "util", tag = "5.3.7" }
 mwc_core = { git = "https://github.com/cypherstack/mwc-node", subdir = "core", tag = "5.3.7" }
 
-mwc_wallet_api = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "api", branch = "silent" }
-mwc_wallet_impls = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "impls", branch = "silent" }
-mwc_wallet_libwallet = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "libwallet", branch = "silent" }
-mwc_wallet_config = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "config", branch = "silent" }
-mwc_wallet_util = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "util", branch = "silent" }
-mwc_wallet_controller = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "controller", branch = "silent" }
+mwc_wallet_api = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "api", rev = "48c9738c8c36f2a4596d2458bf2274f6aa4fffc6" }
+mwc_wallet_impls = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "impls", rev = "48c9738c8c36f2a4596d2458bf2274f6aa4fffc6" }
+mwc_wallet_libwallet = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "libwallet", rev = "48c9738c8c36f2a4596d2458bf2274f6aa4fffc6" }
+mwc_wallet_config = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "config", rev = "48c9738c8c36f2a4596d2458bf2274f6aa4fffc6" }
+mwc_wallet_util = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "util", rev = "48c9738c8c36f2a4596d2458bf2274f6aa4fffc6" }
+mwc_wallet_controller = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "controller", rev = "48c9738c8c36f2a4596d2458bf2274f6aa4fffc6" }
 
 url = "2.1.0"
 futures = "0.3.15"

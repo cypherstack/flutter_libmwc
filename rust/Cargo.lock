@@ -3814,7 +3814,7 @@ dependencies = [
 [[package]]
 name = "mwc_wallet_api"
 version = "5.3.4"
-source = "git+https://github.com/cypherstack/mwc-wallet?branch=silent#651603d4647fa46c9bf22f067afa0a0150e0048f"
+source = "git+https://github.com/cypherstack/mwc-wallet?rev=48c9738c8c36f2a4596d2458bf2274f6aa4fffc6#48c9738c8c36f2a4596d2458bf2274f6aa4fffc6"
 dependencies = [
  "base64 0.12.3",
  "chrono",
@@ -3838,7 +3838,7 @@ dependencies = [
 [[package]]
 name = "mwc_wallet_config"
 version = "5.3.4"
-source = "git+https://github.com/cypherstack/mwc-wallet?branch=silent#651603d4647fa46c9bf22f067afa0a0150e0048f"
+source = "git+https://github.com/cypherstack/mwc-wallet?rev=48c9738c8c36f2a4596d2458bf2274f6aa4fffc6#48c9738c8c36f2a4596d2458bf2274f6aa4fffc6"
 dependencies = [
  "dirs 2.0.2",
  "mwc_wallet_util",
@@ -3852,7 +3852,7 @@ dependencies = [
 [[package]]
 name = "mwc_wallet_controller"
 version = "5.3.4"
-source = "git+https://github.com/cypherstack/mwc-wallet?branch=silent#651603d4647fa46c9bf22f067afa0a0150e0048f"
+source = "git+https://github.com/cypherstack/mwc-wallet?rev=48c9738c8c36f2a4596d2458bf2274f6aa4fffc6#48c9738c8c36f2a4596d2458bf2274f6aa4fffc6"
 dependencies = [
  "chrono",
  "colored",
@@ -3887,7 +3887,7 @@ dependencies = [
 [[package]]
 name = "mwc_wallet_impls"
 version = "5.3.4"
-source = "git+https://github.com/cypherstack/mwc-wallet?branch=silent#651603d4647fa46c9bf22f067afa0a0150e0048f"
+source = "git+https://github.com/cypherstack/mwc-wallet?rev=48c9738c8c36f2a4596d2458bf2274f6aa4fffc6#48c9738c8c36f2a4596d2458bf2274f6aa4fffc6"
 dependencies = [
  "base64 0.12.3",
  "blake2-rfc",
@@ -3922,7 +3922,7 @@ dependencies = [
 [[package]]
 name = "mwc_wallet_libwallet"
 version = "5.3.4"
-source = "git+https://github.com/cypherstack/mwc-wallet?branch=silent#651603d4647fa46c9bf22f067afa0a0150e0048f"
+source = "git+https://github.com/cypherstack/mwc-wallet?rev=48c9738c8c36f2a4596d2458bf2274f6aa4fffc6#48c9738c8c36f2a4596d2458bf2274f6aa4fffc6"
 dependencies = [
  "base64 0.12.3",
  "bigdecimal",
@@ -3982,7 +3982,7 @@ dependencies = [
 [[package]]
 name = "mwc_wallet_util"
 version = "5.3.4"
-source = "git+https://github.com/cypherstack/mwc-wallet?branch=silent#651603d4647fa46c9bf22f067afa0a0150e0048f"
+source = "git+https://github.com/cypherstack/mwc-wallet?rev=48c9738c8c36f2a4596d2458bf2274f6aa4fffc6#48c9738c8c36f2a4596d2458bf2274f6aa4fffc6"
 dependencies = [
  "data-encoding",
  "ed25519-dalek",
