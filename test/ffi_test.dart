@@ -61,11 +61,29 @@ void main() {
     expect(Libmwc.validateSendAddress(address: 'invalid_address'), isFalse);
   });
 
-  test('creates a wallet and opens it', () async {
-    final walletDir = await Directory.systemTemp.createTemp(
-      'flutter_libmwc_wallet_',
-    );
-    addTearDown(() async {
+  // Encoding a slatepack needs the Rust library's global chain type, which only
+  // a wallet call sets. Without it the library aborts the whole test process,
+  // so every test that needs it gets it from this setUpAll, in any order.
+  group('with an initialized wallet', () {
+    const password = 'test_password_123';
+    late Directory walletDir;
+    late String config;
+    late String handle;
+
+    setUpAll(() async {
+      walletDir = await Directory.systemTemp.createTemp(
+        'flutter_libmwc_wallet_',
+      );
+      config = _walletConfig(walletDir.path);
+      handle = await Libmwc.initializeNewWallet(
+        config: config,
+        mnemonic: Libmwc.getMnemonic(),
+        password: password,
+        name: 'ffi_test_${DateTime.now().microsecondsSinceEpoch}',
+      );
+    });
+
+    tearDownAll(() async {
       try {
         await walletDir.delete(recursive: true);
       } on FileSystemException {
@@ -73,54 +91,50 @@ void main() {
       }
     });
 
-    final config = _walletConfig(walletDir.path);
-    final name = 'ffi_test_${DateTime.now().microsecondsSinceEpoch}';
-    final handle = await Libmwc.initializeNewWallet(
-      config: config,
-      mnemonic: Libmwc.getMnemonic(),
-      password: 'test_password_123',
-      name: name,
-    );
-    expect(handle.toUpperCase(), isNot(contains('ERROR')));
+    test('creates a wallet and opens it', () async {
+      expect(handle.toUpperCase(), isNot(contains('ERROR')));
 
-    final opened = await Libmwc.openWallet(
-      config: config,
-      password: 'test_password_123',
-    );
-    expect(opened.toUpperCase(), isNot(contains('ERROR')));
-  });
+      final opened = await Libmwc.openWallet(
+        config: config,
+        password: password,
+      );
+      expect(opened.toUpperCase(), isNot(contains('ERROR')));
+    });
 
-  test('round-trips an unencrypted slatepack', () async {
-    final encoded = await Libmwc.encodeSlatepack(
-      slateJson: _compactSlateJson,
-      encrypt: false,
-    );
-
-    expect(encoded.slatepack, contains('BEGINSLATE'));
-    expect(encoded.slatepack, contains('ENDSLATE'));
-    expect(encoded.wasEncrypted, isFalse);
-
-    final decoded = await Libmwc.decodeSlatepack(slatepack: encoded.slatepack);
-    final slate = jsonDecode(decoded.slateJson) as Map<String, dynamic>;
-    expect(slate['id'], 'e2757000-4a03-47f9-b6fe-ed91dc2ceb9f');
-    expect(await Libmwc.isSlatepackEncrypted(encoded.slatepack), isFalse);
-  });
-
-  test('requires wallet context for encrypted slatepacks', () async {
-    await expectLater(
-      Libmwc.encodeSlatepack(
+    test('round-trips an unencrypted slatepack', () async {
+      final encoded = await Libmwc.encodeSlatepack(
         slateJson: _compactSlateJson,
-        recipientAddress: 'dummy@mwcmqs.mwc.mw',
-        encrypt: true,
-        wallet: null,
-      ),
-      throwsA(
-        predicate((error) {
-          final message = error.toString().toLowerCase();
-          return message.contains('wallet') && message.contains('required');
-        }),
-      ),
-    );
+        encrypt: false,
+      );
+
+      expect(encoded.slatepack, contains('BEGINSLATE'));
+      expect(encoded.slatepack, contains('ENDSLATE'));
+      expect(encoded.wasEncrypted, isFalse);
+
+      final decoded = await Libmwc.decodeSlatepack(
+        slatepack: encoded.slatepack,
+      );
+      final slate = jsonDecode(decoded.slateJson) as Map<String, dynamic>;
+      expect(slate['id'], 'e2757000-4a03-47f9-b6fe-ed91dc2ceb9f');
+      expect(await Libmwc.isSlatepackEncrypted(encoded.slatepack), isFalse);
+    });
+
+    test('requires wallet context for encrypted slatepacks', () async {
+      await expectLater(
+        Libmwc.encodeSlatepack(
+          slateJson: _compactSlateJson,
+          recipientAddress: 'dummy@mwcmqs.mwc.mw',
+          encrypt: true,
+          wallet: null,
+        ),
+        throwsA(
+          predicate((error) {
+            final message = error.toString().toLowerCase();
+            return message.contains('wallet') && message.contains('required');
+          }),
+        ),
+      );
+    });
   });
 
   test('rejects a malformed slatepack', () async {
