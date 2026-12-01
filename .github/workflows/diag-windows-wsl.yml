@@ -1,0 +1,110 @@
+# Throwaway diagnostic: the Windows host job of dnix's native.yml (pinned
+# 2fd2ed7), with disk and memory logged on both the Windows and WSL sides, to
+# find why the WSL build dies mid-compile on newer runner images.
+name: Diagnose Windows WSL build
+
+on:
+  push:
+    branches: [diag/windows-wsl]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows host (WSL2), instrumented
+    runs-on: windows-2025
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Windows state before the build, and start the Windows-side monitor
+        shell: pwsh
+        run: |
+          "ImageVersion=$env:ImageVersion ImageOS=$env:ImageOS"
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cs = Get-CimInstance Win32_ComputerSystem
+          "CPUs=$($cs.NumberOfLogicalProcessors) RAM=$([math]::Round($cs.TotalPhysicalMemory/1GB,1))GB free=$([math]::Round($os.FreePhysicalMemory/1MB,1))GB"
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}} -AutoSize | Out-String
+          Get-CimInstance Win32_PageFileUsage | Format-Table Name, AllocatedBaseSize, CurrentUsage -AutoSize | Out-String
+          $log = Join-Path $env:RUNNER_TEMP 'windows-monitor.log'
+          $script = @'
+          param($log)
+          $vhdPath = $null
+          while ($true) {
+            if (-not $vhdPath) {
+              $vhdPath = Get-ChildItem -Path $env:LOCALAPPDATA -Recurse -Depth 5 -Filter ext4.vhdx -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+              if ($vhdPath) { Add-Content -Path $log -Value "WSL disk: $vhdPath" }
+            }
+            $os = Get-CimInstance Win32_OperatingSystem
+            $c = Get-PSDrive C; $d = Get-PSDrive D -ErrorAction SilentlyContinue
+            $vm = Get-Process vmmem, vmmemWSL -ErrorAction SilentlyContinue | Measure-Object WorkingSet64 -Sum
+            $vhd = if ($vhdPath) { (Get-Item $vhdPath).Length } else { 0 }
+            $line = "{0:HH:mm:ss} C_free={1:N1}GB D_free={2:N1}GB mem_free={3:N1}GB vmmem={4:N1}GB vhdx={5:N1}GB" -f (Get-Date).ToUniversalTime(), ($c.Free/1GB), ($d.Free/1GB), ($os.FreePhysicalMemory/1MB), ($vm.Sum/1GB), ($vhd/1GB)
+            Add-Content -Path $log -Value $line
+            Start-Sleep -Seconds 30
+          }
+          '@
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'windows-monitor.ps1'
+          Set-Content -Path $scriptPath -Value $script
+          Start-Process pwsh -ArgumentList '-NoProfile', '-File', $scriptPath, $log -WindowStyle Hidden
+          "Windows monitor started, logging to $log"
+
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: 2
+          wsl-conf: |
+            [boot]
+            systemd=true
+          additional-packages: curl xz-utils git ca-certificates
+
+      - name: Install Nix inside WSL2
+        shell: wsl-bash {0}
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix/tag/v3.11.2 \
+            | sh -s -- install linux --no-confirm
+
+      - name: Build on the Linux file system inside WSL2, with a WSL-side monitor
+        shell: wsl-bash {0}
+        run: |
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          echo "== WSL before the build"
+          uname -a; nproc; free -m; df -h / /tmp /mnt/c /mnt/d 2>/dev/null
+          swapon --show || true
+          nix config show 2>/dev/null | grep -E '^(max-jobs|cores|sandbox) ' || true
+          ( while sleep 30; do
+              m=$(free -m | awk 'NR==2{printf "mem_used=%sM avail=%sM", $3, $7} NR==3{printf " swap_used=%sM/%sM", $3, $2}')
+              r=$(df -BG / | awk 'NR==2{printf "root_used=%s avail=%s", $3, $4}')
+              j=$(pgrep -c rustc || true)
+              echo "[wsl-monitor] $(date -u +%T) $m $r rustc=$j"
+            done ) &
+          workspace=$(wslpath -u '${{ github.workspace }}')
+          rm -rf ~/checkout
+          git clone -q "$workspace" ~/checkout
+          cd ~/checkout
+          set -o pipefail
+          report() { echo "::error::$(grep -v '^warning:' "$1" | tail -c 1500 | tr '\n' ' ')"; exit 1; }
+          nix build '.#all' -L --out-link result 2>&1 | tee build.log || report build.log
+          echo "== WSL after the build"
+          free -m; df -h /
+
+      - name: State after the build
+        if: always()
+        shell: pwsh
+        run: |
+          "== Windows monitor log (every 30 s)"
+          Get-Content (Join-Path $env:RUNNER_TEMP 'windows-monitor.log') -ErrorAction SilentlyContinue
+          "== Drives now"
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}} -AutoSize | Out-String
+          "== WSL distributions"
+          wsl.exe --list --verbose
+          "== Inside WSL, if it still runs"
+          $job = Start-Job { wsl.exe -d Ubuntu-24.04 -- sh -c 'uptime; free -m; df -h /; dmesg 2>/dev/null | grep -iE "oom|killed|out of memory|i/o error|ext4|bus error|no space" | tail -40; dmesg 2>/dev/null | tail -30' }
+          if (Wait-Job $job -Timeout 60) { Receive-Job $job } else { "WSL did not answer within 60 s" }
+          "== Recent Windows errors and warnings"
+          Get-WinEvent -FilterHashtable @{ LogName = 'System'; Level = 1, 2, 3; StartTime = (Get-Date).AddHours(-4) } -MaxEvents 40 -ErrorAction SilentlyContinue |
+            Format-Table TimeCreated, ProviderName, Id, @{n='Message';e={($_.Message -split "`n")[0]}} -AutoSize -Wrap | Out-String -Width 220
