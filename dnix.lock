@@ -1,17 +1,17 @@
 {
-  "release": "41ce961e0a4b",
-  "date": "2026-10-28",
+  "release": "0a96723388a1",
+  "date": "2026-12-01",
   "files": {
-    "aarch64-apple-darwin/libmwc_wallet.dylib": "499899e7208f813e5504e5f6b8c30bb8453083d58347819288f627aee6217828",
-    "aarch64-apple-ios-sim/libmwc_wallet.dylib": "1118f3b853eca86f29379462ced5112f11632503a3e4f50ebdeaa67c692e127b",
-    "aarch64-apple-ios/libmwc_wallet.dylib": "7e0fbbb0a5bc79456a716f043f29fedb0e6fa8c0a1690c9eda5239b74c7f12cf",
-    "aarch64-linux-android/libmwc_wallet.so": "cb361758267530c2b454f3aee1bdd0665b48d1da52beb956d9f76db6e57bd4f7",
-    "aarch64-unknown-linux-gnu/libmwc_wallet.so": "62928987451dfa14184bb818664100a792606a507129fb2eeedd8b96a908420b",
-    "armv7-linux-androideabi/libmwc_wallet.so": "29cc0dd76d762ac72ac80cb368d0c322453301a8c98005e6315455a09173a6b4",
-    "x86_64-apple-darwin/libmwc_wallet.dylib": "9318bffc19ac4685db4d66edf713f794f1e6f55bb640ac7a556d4110143deae7",
-    "x86_64-apple-ios/libmwc_wallet.dylib": "77bf055d942b3444c6da8a4b11d5bf059882fb2b4be02f146a78a4d87a658412",
-    "x86_64-linux-android/libmwc_wallet.so": "9009fa19513ec49c04e7f032d3b47f046122446d99facf97067ea1e3ae188b24",
-    "x86_64-pc-windows-msvc/mwc_wallet.dll": "1592d57fcfb478820110a2a04f06adae3229635b2495646de60e310fd726edb4",
-    "x86_64-unknown-linux-gnu/libmwc_wallet.so": "f366361b59307190de1e999f7fabdfeaa7b85ba72e869a384d0d4130515fe0a0"
+    "aarch64-apple-darwin/libmwc_wallet.dylib": "16e07c1cf55ec96d6d3081ad7cfbc2c35368c000f76ae6cf6404d2420a5c865b",
+    "aarch64-apple-ios-sim/libmwc_wallet.dylib": "9e601c9d4da30867a24bfca66cb355ec7ee59c54bd3e82b7dd704e95f1c44ff6",
+    "aarch64-apple-ios/libmwc_wallet.dylib": "27444ebf64e7d8f0efa77a00806ca8d185e76e367f982842e97761fe9e3d0d9b",
+    "aarch64-linux-android/libmwc_wallet.so": "a9b625f9a87c7fc47edceeace35db5a07fedb691b3064f706db32cc35cbcf215",
+    "aarch64-unknown-linux-gnu/libmwc_wallet.so": "149e962ad9d5a6d105253178625224c1b995ec7dbf44b3fcb9cc9ed50a0f5a3e",
+    "armv7-linux-androideabi/libmwc_wallet.so": "0586d890792047f7644652b6dae1765f3768763455d49109f9cac5b14292993b",
+    "x86_64-apple-darwin/libmwc_wallet.dylib": "d28106603851687b3fd7332c72ded63330f4d7608ff59c113b2df74edf66b812",
+    "x86_64-apple-ios/libmwc_wallet.dylib": "9e3dd0f43ec10d74da279f90549b68c2d7e02c2ef93dd1ab404bee897ecc72b1",
+    "x86_64-linux-android/libmwc_wallet.so": "bb528686b5899a465e49c3c392ee2be97c3b5b73891fa034d1952edeb3bd1fa8",
+    "x86_64-pc-windows-msvc/mwc_wallet.dll": "b8740c28c03d59987a2d6e7ad02ea6324aba9247e3cf71fda3a2ffb36f7e3ec3",
+    "x86_64-unknown-linux-gnu/libmwc_wallet.so": "6596fbe8794898695794fb0c1d8a490e7d5e1018262b9f437ee1bfc9426e9917"
   }
 }

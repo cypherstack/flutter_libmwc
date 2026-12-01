@@ -442,6 +442,7 @@ class WalletService {
         success: true,
         slateId: fin.slateId,
         commitId: fin.commitId,
+        posted: fin.posted,
       );
     } catch (e) {
       _logError('Failed to finalize slatepack: $e');
@@ -453,7 +454,7 @@ class WalletService {
   }
 
 /// Start MWCMQS listener using same FFI functions as test battery.
-  static void startMwcMqsListener() {
+  static Future<void> startMwcMqsListener() async {
     try {
       if (_currentWalletHandle == null) {
         throw Exception('No wallet is currently open');
@@ -469,12 +470,12 @@ class WalletService {
       });
       
       // Use the same FFI function as test battery.
-      Libmwc.startMwcMqsListener(
+      final result = await Libmwc.startMwcMqsListener(
         wallet: _currentWalletHandle!,
         mwcmqsConfig: mwcmqsConfig,
       );
       
-      _logInfo('MWCMQS listener started successfully');
+      _logInfo('MWCMQS listener start: ${result.name}');
       
     } catch (e) {
       _logError('Failed to start MWCMQS listener: $e');
@@ -483,14 +484,19 @@ class WalletService {
   }
 
 /// Stop MWCMQS listener using same FFI functions as test battery.
-  static void stopMwcMqsListener() {
+  static Future<void> stopMwcMqsListener() async {
     try {
       _logInfo('Stopping MWCMQS listener');
       
       // Use the same FFI function as test battery.
-      Libmwc.stopMwcMqsListener();
+      final wallet = _currentWalletHandle;
+      final stopped =
+          wallet != null && await Libmwc.stopMwcMqsListener(wallet: wallet);
       
-      _logInfo('MWCMQS listener stopped successfully');
+      _logInfo(stopped
+          ? 'MWCMQS listener stopped successfully'
+          : 'No MWCMQS listener stopped: none was running for this wallet, '
+              'or it is still stopping');
       
     } catch (e) {
       _logError('Failed to stop MWCMQS listener: $e');
@@ -713,11 +719,13 @@ class FinalizeSlatepackResult {
   final String? error;
   final String? slateId;
   final String? commitId;
+  final bool posted;
 
   FinalizeSlatepackResult({
     required this.success,
     this.error,
     this.slateId,
     this.commitId,
+    this.posted = false,
   });
 }

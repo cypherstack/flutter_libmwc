@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_libmwc/lib.dart';
@@ -738,6 +739,12 @@ class FFITestService {
     return allPassed;
   }
   
+  /// Stops a listener started through the raw FFI, so it does not hold the
+  /// process's one listener slot.
+  static void _releaseListener(Pointer<Void> listener) {
+    if (listener.address != 0) lib_mwc.mwcMqsListenerStop(listener);
+  }
+
   /// Run MWCMQS listener functionality integration tests.
   static Future<bool> _runMWCMQSTests() async {
     bool allPassed = true;
@@ -756,7 +763,7 @@ class FFITestService {
             final testWallet = '[test_handle]';
             final testConfig = '{"test":"config"}';
             // This will likely fail but confirms the function is accessible.
-            lib_mwc.mwcMqsListenerStart(testWallet, testConfig);
+            _releaseListener(lib_mwc.mwcMqsListenerStart(testWallet, testConfig));
             return 'MWCMQS FFI functions verified: mwcMqsListenerStart accessible and callable';
           } catch (functionError) {
             // Expected to fail with invalid parameters, but function should be accessible.
@@ -816,6 +823,7 @@ class FFITestService {
             
             // This should fail gracefully with a parameter error, not crash.
             final result = lib_mwc.mwcMqsListenerStart(invalidWallet, invalidConfig);
+            _releaseListener(result);
             
             // If we get a result without crashing, that's unexpected but good.
             return 'MWCMQS listener API accessible: start function callable, returned pointer ${result.address}';
@@ -865,7 +873,7 @@ class FFITestService {
           // Test high-level API call structure.
           try {
             // This should fail gracefully since we don't have a real wallet/server.
-            Libmwc.startMwcMqsListener(
+            await Libmwc.startMwcMqsListener(
               wallet: '[test_wallet_handle]',
               mwcmqsConfig: jsonEncode({
                 'mwcmqs_domain': 'mqs.mwc.mw',
@@ -879,11 +887,15 @@ class FFITestService {
             
           } catch (apiError) {
             // Expected to fail without real wallet, but validates API structure.
-            if (apiError.toString().contains('handle') || 
-                apiError.toString().contains('wallet') ||
-                apiError.toString().contains('connection') ||
-                apiError.toString().contains('invalid')) {
-              return 'MWCMQS high-level API structure validated (expected failure without real wallet): ${apiError.toString().substring(0, 80)}...';
+            final message = apiError.toString();
+            if (message.contains('handle') ||
+                message.contains('wallet') ||
+                message.contains('connection') ||
+                message.contains('invalid')) {
+              final preview = message.length > 80
+                  ? '${message.substring(0, 80)}...'
+                  : message;
+              return 'MWCMQS high-level API structure validated (expected failure without real wallet): $preview';
             }
             throw apiError;
           }

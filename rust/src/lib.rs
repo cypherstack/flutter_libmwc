@@ -3,6 +3,10 @@ use std::os::raw::c_char;
 use std::ffi::{CString, CStr, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Mutex as StdMutex;
+use std::thread;
+use std::time::{Duration, Instant};
 use std::sync::Once;
 use rand::thread_rng;
 use serde::{Deserialize, Serialize};
@@ -213,8 +217,6 @@ extern crate simplelog;
 
 use log::Level;
 use android_logger::Config as AndroidConfig;
-use ffi_helpers::{export_task, Task};
-use ffi_helpers::task::{CancellationToken, TaskHandle};
 
 /*
     Create a new wallet
@@ -619,11 +621,6 @@ pub unsafe extern "C" fn mwc_rust_create_tx(
 
     let tuple_wallet_data: (u64, Option<SecretKey>) = serde_json::from_str(wallet_data).unwrap();
 
-    let listen = Listener {
-        wallet_ptr_str: wallet_data.to_string(),
-        mwcmqs_config: mwcmqs_config.parse().unwrap()
-    };
-
     let wlt = tuple_wallet_data.0;
     let sek_key = tuple_wallet_data.1;
     ensure_wallet!(wlt, wallet);
@@ -638,8 +635,6 @@ pub unsafe extern "C" fn mwc_rust_create_tx(
         note
     ) {
         Ok(slate) => {
-            //Spawn listener again
-            //listener_spawn(&listen);
             slate
         }, Err(e ) => {
             let error_msg = format!("Error {}", &e.to_string());
@@ -1596,12 +1591,13 @@ pub fn tx_strategies(
         minimum_confirmations,
         max_outputs: 500,
         num_change_outputs: 1,
+        selection_strategy_is_use_all: false,
         estimate_only: Some(true),
         message: None,
         ..Default::default()
     };
 
-    match owner::init_send_tx(&mut **w, keychain_mask.as_ref(), &args, true, 1) {
+    match owner::init_send_tx(&mut **w, keychain_mask.as_ref(), &args, false, 1) {
         Ok(slate) => {
             result.push(Strategy {
                 selection_strategy_is_use_all: false,
@@ -1968,105 +1964,336 @@ pub fn tx_send_http(
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Listener {
-    pub wallet_ptr_str: String,
-    // pub wallet_data: (u64, Option<SecretKey>),
-    pub mwcmqs_config: String
+/// A started MWCMQS listener.
+///
+/// The worker thread starts the broker and then waits for the broker thread
+/// to end, so a finished worker means the broker has exited. Stop waits for
+/// that before it reports success, which keeps a stopped broker from
+/// resetting a newer broker's registration.
+struct MwcMqsListener {
+    id: u64,
+    cancelled: Arc<AtomicBool>,
+    worker_done: Arc<AtomicBool>,
+    worker: StdMutex<Option<thread::JoinHandle<Result<(), String>>>>,
+    watcher: StdMutex<Option<thread::JoinHandle<()>>>,
+    watcher_thread: thread::Thread,
 }
 
-
-impl Task for Listener {
-    type Output = usize;
-
-    fn run(&self, cancel_tok: &CancellationToken) -> Result<Self::Output, anyhow::Error> {
-        install_panic_hook();
-        // export_task! runs us on a fresh thread; seed CHAIN_TYPE for it.
-        let target_chaintype = ChainTypes::Mainnet;
-        global::set_global_chain_type(target_chaintype);
-        if global::get_chain_type() != target_chaintype {
-            global::set_local_chain_type(target_chaintype);
-        }
-        let mut spins = 0;
-        let tuple_wallet_data: (u64, Option<SecretKey>) = serde_json::from_str(&self.wallet_ptr_str)?;
-        let wlt = tuple_wallet_data.0;
-        let sek_key = tuple_wallet_data.1;
-        let mwcmqs_conf = serde_json::from_str::<MQSConfig>(&self.mwcmqs_config)?;
-
-        unsafe {
-            ensure_wallet!(wlt, wallet);
-            if mwc_wallet_impls::adapters::get_mwcmqs_brocker().is_none() {
-                let mwcmqs_broker = controller::init_start_mwcmqs_listener(
-                    wallet.clone(),
-                    mwcmqs_conf.clone(),
-                    Arc::new(Mutex::new(sek_key.clone())),
-                    true,
-                );
-                match mwcmqs_broker {
-                    Ok((_, _subsriber)) => {
-                        println!("MWCMQS listener started successfully.");
-                    }
-                    Err(e) => {
-                        println!("Error starting MWCMQS listener: {}", e);
-                    }
-                }
-            }
-        }
-        Ok(spins)
+impl MwcMqsListener {
+    fn finished(&self) -> bool {
+        let thread_finished = |handle: Option<bool>| handle.unwrap_or(true);
+        self.worker_done.load(AtomicOrdering::SeqCst)
+            && thread_finished(self.worker.lock().unwrap().as_ref().map(|w| w.is_finished()))
+            && thread_finished(self.watcher.lock().unwrap().as_ref().map(|w| w.is_finished()))
     }
 }
 
-export_task! {
-    Task: Listener;
-    spawn: mwc_listener_spawn;
-    wait: mwc_listener_wait;
-    poll: mwc_listener_poll;
-    cancel: mwc_listener_cancel_internal;
-    cancelled: mwc_listener_cancelled;
-    handle_destroy: mwc_listener_handle_destroy;
-    result_destroy: mwc_listener_result_destroy;
+// The one listener of this process. Dart refers to it by id, so a Dart
+// isolate that did not start it (after a hot restart, or a new Flutter
+// engine in the same process) can still find, stop and replace it, and a
+// stale id can never reach freed memory.
+static MWCMQS_LISTENER: StdMutex<Option<Arc<MwcMqsListener>>> = StdMutex::new(None);
+static MWCMQS_LISTENER_NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn mwcmqs_listener(id: u64) -> Option<Arc<MwcMqsListener>> {
+    MWCMQS_LISTENER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|listener| listener.id == id)
+        .cloned()
 }
 
+// Sets the flag and wakes the watcher when the worker ends, including by
+// panic.
+struct WorkerDone(Arc<AtomicBool>, thread::Thread);
+
+impl Drop for WorkerDone {
+    fn drop(&mut self) {
+        self.0.store(true, AtomicOrdering::SeqCst);
+        self.1.unpark();
+    }
+}
+
+// How long one stop call waits for the broker thread to exit. The relay
+// request that wakes the broker comes first and has its own 60 s timeout.
+const MWCMQS_LISTENER_STOP_WAIT: Duration = Duration::from_secs(10);
+const MWCMQS_LISTENER_POLL: Duration = Duration::from_millis(50);
+// How often a cancelled listener's broker is woken again. `stop` sends the
+// wake request before it clears `running`, so the broker can already be in a
+// new long poll by then.
+const MWCMQS_LISTENER_WAKE_INTERVAL: Duration = Duration::from_secs(2);
+
+const MWCMQS_LISTENER_STARTING: i32 = 0;
+const MWCMQS_LISTENER_RUNNING: i32 = 1;
+const MWCMQS_LISTENER_STOPPING: i32 = 2;
+const MWCMQS_LISTENER_EXITED: i32 = 3;
+
+fn run_mwcmqs_listener(
+    wallet_data: &str,
+    mwcmqs_config: &str,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    install_panic_hook();
+    // The listener runs on a fresh thread; seed CHAIN_TYPE for it.
+    let target_chaintype = ChainTypes::Mainnet;
+    global::set_global_chain_type(target_chaintype);
+    if global::get_chain_type() != target_chaintype {
+        global::set_local_chain_type(target_chaintype);
+    }
+    let (wlt, sek_key): (u64, Option<SecretKey>) =
+        serde_json::from_str(wallet_data).map_err(|e| e.to_string())?;
+    let mwcmqs_conf =
+        serde_json::from_str::<MQSConfig>(mwcmqs_config).map_err(|e| e.to_string())?;
+    let relay = format!("{}:{}", mwcmqs_conf.mwcmqs_domain, mwcmqs_conf.mwcmqs_port);
+    if cancelled.load(AtomicOrdering::SeqCst) {
+        return Err("MWCMQS listener start was cancelled".to_string());
+    }
+    // Only this process's one listener registers a broker, and the previous
+    // one has finished, so anything registered is left over: a broker whose
+    // thread ended before it was registered, or died without clearing its
+    // flag. Upstream refuses to start while any broker is registered.
+    if let Some((_, mut stale)) = mwc_wallet_impls::adapters::get_mwcmqs_brocker() {
+        stale.stop();
+    }
+
+    unsafe {
+        ensure_wallet!(wlt, wallet);
+        controller::init_start_mwcmqs_listener(
+            wallet.clone(),
+            mwcmqs_conf,
+            Arc::new(Mutex::new(sek_key)),
+            true,
+        )
+        .map_err(|e| format!("Error starting MWCMQS listener: {}", e))?;
+    }
+
+    // The broker thread has ended, normally or by panic. A panic leaves the
+    // broker flagged running and registered, and a broker that ended before
+    // it was registered stays registered too, so clear it unconditionally.
+    if let Some((_, mut stale)) = mwc_wallet_impls::adapters::get_mwcmqs_brocker() {
+        stale.stop();
+    }
+    if cancelled.load(AtomicOrdering::SeqCst) {
+        Ok(())
+    } else {
+        Err(format!(
+            "MWCMQS listener for {} stopped on its own; the relay may be unreachable",
+            relay
+        ))
+    }
+}
+
+// Once the listener is cancelled, stops and wakes its broker until the
+// worker ends; until then it sleeps. The broker is kept after its
+// registration is cleared: its thread can still mark it running if it had
+// not reached its loop when it was stopped. While this worker runs no other
+// listener can be started, so clearing the registry again is safe.
+fn watch_mwcmqs_listener(cancelled: &AtomicBool, worker_done: &AtomicBool) {
+    let mut subscriber = None;
+    let mut last_stop: Option<Instant> = None;
+    while !worker_done.load(AtomicOrdering::SeqCst) {
+        if !cancelled.load(AtomicOrdering::SeqCst) {
+            thread::park();
+            continue;
+        }
+        if let Some((_, registered)) = mwc_wallet_impls::adapters::get_mwcmqs_brocker() {
+            subscriber = Some(registered);
+        }
+        if let Some(subscriber) = subscriber.as_mut() {
+            let wake_due = last_stop
+                .map_or(true, |stopped| stopped.elapsed() >= MWCMQS_LISTENER_WAKE_INTERVAL);
+            // `stop` clears the local broker even when the relay request it
+            // sends first fails, so its result is not checked.
+            if subscriber.is_running() || wake_due {
+                subscriber.stop();
+                last_stop = Some(Instant::now());
+            }
+        }
+        thread::park_timeout(MWCMQS_LISTENER_POLL);
+    }
+}
+
+/// Start the MWCMQS listener and return its id, or 0 if a listener is
+/// already registered or its threads could not be created. The id is
+/// released by `mwc_listener_cancel` once that reports the listener stopped.
 #[no_mangle]
 pub unsafe extern "C" fn mwc_rust_mwcmqs_listener_start(
     wallet: *const c_char,
     mwcmqs_config: *const c_char,
 ) -> *mut c_void {
     install_panic_hook();
-    let wallet_ptr = CStr::from_ptr(wallet);
-    let mwcmqs_config = CStr::from_ptr(mwcmqs_config);
-    let mwcmqs_config = mwcmqs_config.to_str().unwrap();
+    let wallet_data = CStr::from_ptr(wallet).to_str().unwrap().to_string();
+    let mwcmqs_config = CStr::from_ptr(mwcmqs_config).to_str().unwrap().to_string();
 
-    let wallet_data = wallet_ptr.to_str().unwrap();
-    let listen = Listener {
-        wallet_ptr_str: wallet_data.to_string(),
-        mwcmqs_config: mwcmqs_config.parse().unwrap()
+    let mut slot = MWCMQS_LISTENER.lock().unwrap();
+    if slot.is_some() {
+        return std::ptr::null_mut();
+    }
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_done = Arc::new(AtomicBool::new(false));
+
+    let watcher_cancelled = cancelled.clone();
+    let watcher_done = worker_done.clone();
+    let watcher = match thread::Builder::new()
+        .name("mwcmqs-listener-stop".to_string())
+        .spawn(move || watch_mwcmqs_listener(&watcher_cancelled, &watcher_done))
+    {
+        Ok(watcher) => watcher,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let watcher_thread = watcher.thread().clone();
+
+    let worker_cancelled = cancelled.clone();
+    let done = WorkerDone(worker_done.clone(), watcher_thread.clone());
+    let worker = thread::Builder::new()
+        .name("mwcmqs-listener".to_string())
+        .spawn(move || {
+            let _done = done;
+            run_mwcmqs_listener(&wallet_data, &mwcmqs_config, &worker_cancelled)
+        });
+    let worker = match worker {
+        Ok(worker) => worker,
+        Err(_) => {
+            worker_done.store(true, AtomicOrdering::SeqCst);
+            watcher_thread.unpark();
+            let _ = watcher.join();
+            return std::ptr::null_mut();
+        }
     };
 
-    let handler = mwc_listener_spawn(&listen);
-    let handler_value = handler.read();
-    let boxed_handler = Box::new(handler_value);
-    Box::into_raw(boxed_handler) as *mut _
+    let id = MWCMQS_LISTENER_NEXT_ID.fetch_add(1, AtomicOrdering::SeqCst);
+    *slot = Some(Arc::new(MwcMqsListener {
+        id,
+        cancelled,
+        worker_done,
+        worker: StdMutex::new(Some(worker)),
+        watcher: StdMutex::new(Some(watcher)),
+        watcher_thread,
+    }));
+    id as usize as *mut c_void
 }
 
+/// The id of the registered listener, or 0 if there is none.
 #[no_mangle]
-pub unsafe extern "C" fn mwc_listener_cancel(handler: *mut c_void) -> *const c_char {
-    let handle = handler as *mut TaskHandle<usize>;
-    mwc_listener_cancel_internal(handle);
-    if let Some((_, mut subscriber)) = mwc_wallet_impls::adapters::get_mwcmqs_brocker() {
-        if subscriber.is_running() {
-            if subscriber.stop() {
-                println!("MWCMQS listener stopped successfully.");
-            } else {
-                println!("Unable to stop the MWCMQS listener.");
-            }   
+pub extern "C" fn mwc_rust_mwcmqs_listener_current() -> *mut c_void {
+    MWCMQS_LISTENER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or(0, |listener| listener.id) as usize as *mut c_void
+}
+
+/// The state of a listener: 0 starting, 1 running, 2 stopping, 3 exited. An
+/// id that is no longer registered reads as exited. An exited listener's
+/// error is returned by `mwc_listener_cancel`.
+#[no_mangle]
+pub extern "C" fn mwc_rust_mwcmqs_listener_status(handler: *mut c_void) -> i32 {
+    let listener = match mwcmqs_listener(handler as usize as u64) {
+        Some(listener) => listener,
+        None => return MWCMQS_LISTENER_EXITED,
+    };
+    if listener.worker_done.load(AtomicOrdering::SeqCst) {
+        MWCMQS_LISTENER_EXITED
+    } else if listener.cancelled.load(AtomicOrdering::SeqCst) {
+        MWCMQS_LISTENER_STOPPING
+    } else if mwc_wallet_impls::adapters::get_mwcmqs_brocker()
+        .map_or(false, |(_, subscriber)| subscriber.is_running())
+    {
+        MWCMQS_LISTENER_RUNNING
+    } else {
+        MWCMQS_LISTENER_STARTING
+    }
+}
+
+/// Stop a listener and wait for its broker thread to exit.
+///
+/// Returns a JSON object, to be released with `mwc_string_free`:
+/// `{"stopped": bool, "error": string or null}`. When `stopped` is true the
+/// listener is gone, and `error` is why it ended, if it ended on its own. An
+/// id that is no longer registered reports stopped. When `stopped` is false
+/// the listener is still stopping, stays registered, and the call can be
+/// repeated.
+#[no_mangle]
+pub extern "C" fn mwc_listener_cancel(handler: *mut c_void) -> *mut c_char {
+    let response = |stopped: bool, error: Option<String>| {
+        let json = serde_json::json!({ "stopped": stopped, "error": error }).to_string();
+        CString::new(json).unwrap().into_raw()
+    };
+    let id = handler as usize as u64;
+    let listener = match mwcmqs_listener(id) {
+        Some(listener) => listener,
+        None => return response(true, None),
+    };
+
+    listener.cancelled.store(true, AtomicOrdering::SeqCst);
+    listener.watcher_thread.unpark();
+    let deadline = Instant::now() + MWCMQS_LISTENER_STOP_WAIT;
+    while !listener.finished() {
+        if Instant::now() >= deadline {
+            return response(false, None);
+        }
+        thread::sleep(MWCMQS_LISTENER_POLL);
+    }
+
+    {
+        let mut slot = MWCMQS_LISTENER.lock().unwrap();
+        if slot.as_ref().map_or(false, |registered| registered.id == id) {
+            *slot = None;
         }
     }
-    let error_msg = format!("{}", mwc_listener_cancelled(handle));
-    let error_msg_ptr = CString::new(error_msg).unwrap();
-    let ptr = error_msg_ptr.as_ptr();
-    std::mem::forget(error_msg_ptr);
-    ptr
+    if let Some(watcher) = listener.watcher.lock().unwrap().take() {
+        let _ = watcher.join();
+    }
+    let worker = listener.worker.lock().unwrap().take();
+    let error = match worker.map(|worker| worker.join()) {
+        Some(Ok(Ok(()))) => None,
+        Some(Ok(Err(error))) => Some(error),
+        Some(Err(_)) => Some("MWCMQS listener panicked".to_string()),
+        // Another stop call already reported this listener's result.
+        None => None,
+    };
+    response(true, error)
+}
+
+#[cfg(test)]
+mod mwcmqs_listener_tests {
+    use super::*;
+
+    #[test]
+    fn a_listener_that_cannot_start_reports_why() {
+        let wallet = CString::new("not a wallet handle").unwrap();
+        let config = CString::new(r#"{"mwcmqs_domain":"localhost","mwcmqs_port":1}"#).unwrap();
+        unsafe {
+            let listener = mwc_rust_mwcmqs_listener_start(wallet.as_ptr(), config.as_ptr());
+            assert!(!listener.is_null());
+            assert_eq!(mwc_rust_mwcmqs_listener_current(), listener);
+            // One listener per process.
+            assert!(mwc_rust_mwcmqs_listener_start(wallet.as_ptr(), config.as_ptr()).is_null());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while mwc_rust_mwcmqs_listener_status(listener) != MWCMQS_LISTENER_EXITED {
+                assert!(Instant::now() < deadline, "the worker did not exit");
+                thread::sleep(MWCMQS_LISTENER_POLL);
+            }
+
+            let result = mwc_listener_cancel(listener);
+            let json: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(result).to_str().unwrap()).unwrap();
+            crate::strings::mwc_string_free(result);
+            assert_eq!(json["stopped"], true);
+            assert!(json["error"].as_str().unwrap().contains("expected"));
+            assert!(mwc_rust_mwcmqs_listener_current().is_null());
+            assert_eq!(mwc_rust_mwcmqs_listener_status(listener), MWCMQS_LISTENER_EXITED);
+
+            // A released id reports stopped instead of reaching freed memory.
+            let again = mwc_listener_cancel(listener);
+            let json: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(again).to_str().unwrap()).unwrap();
+            crate::strings::mwc_string_free(again);
+            assert_eq!(json["stopped"], true);
+        }
+    }
 }
 
 // ==================================================
@@ -2314,7 +2541,7 @@ fn _tx_finalize_core(
     wallet: &Wallet,
     keychain_mask: Option<SecretKey>,
     slate_json: &str,
-) -> Result<String, Error> {
+) -> Result<(String, bool), Error> {
     // Inflate & upgrade slate
     let slate = Slate::deserialize_upgrade_plain(slate_json)?;
 
@@ -2323,21 +2550,24 @@ fn _tx_finalize_core(
     let finalized = owner_api.finalize_tx(keychain_mask.as_ref(), &slate)?;
 
     // Post the finalized transaction to the network via node client.
-    {
+    let posted = {
         wallet_lock!(wallet, w);
         if let Some(ref tx) = finalized.tx {
             match w.w2n_client().post_tx(tx, true) {
                 Ok(_) => {
                     debug!("Transaction posted (broadcast) for mining");
+                    true
                 },
                 Err(e) => {
                     debug!("Warning: Failed to post (broadcast) transaction to network: {}", e);
+                    false
                 }
             }
         } else {
             debug!("Warning: Finalized slate does not contain a transaction to post");
+            false
         }
-    }
+    };
 
     // Build the same composite tuple shape as init_send does: (txs_json, slate_json).
     let txs = owner_api.retrieve_txs(
@@ -2361,7 +2591,7 @@ fn _tx_finalize_core(
         serde_json::to_string(&txs.1).unwrap(),
         fix_slate_for_mwcqt_compatibility(&finalized, current_height)?,
     );
-    Ok(serde_json::to_string(&pair).unwrap())
+    Ok((serde_json::to_string(&pair).unwrap(), posted))
 }
 
 #[no_mangle]
@@ -2403,9 +2633,13 @@ pub unsafe extern "C" fn mwc_rust_tx_finalize(
     ensure_wallet!(wlt, wallet);
 
     let out = match _tx_finalize_core(&wallet, sek_key.clone(), slate_str) {
-        Ok(final_slate) => {
-            let empty_json = r#"{\"slate_msg\": \"\"}"#;
-            let response_tuple = (&final_slate, &empty_json);
+        Ok((final_slate, posted)) => {
+            let metadata = serde_json::json!({
+                "slate_msg": "",
+                "posted": posted,
+            })
+            .to_string();
+            let response_tuple = (&final_slate, &metadata);
             serde_json::to_string(&response_tuple).unwrap()
         }
         Err(e) => format!("Error {}", e),

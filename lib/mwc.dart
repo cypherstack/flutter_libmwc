@@ -201,13 +201,32 @@ Pointer<Void> mwcMqsListenerStart(String wallet, String MWCMQSConfig) {
   );
 }
 
+@Native<Pointer<Void> Function()>(symbol: 'mwc_rust_mwcmqs_listener_current')
+external Pointer<Void> _mwcMqsListenerCurrent();
+
+/// The process's registered listener, or `nullptr`.
+Pointer<Void> mwcMqsListenerCurrent() => _mwcMqsListenerCurrent();
+
+@Native<Int32 Function(Pointer<Void>)>(
+  symbol: 'mwc_rust_mwcmqs_listener_status',
+)
+external int _mwcMqsListenerStatus(Pointer<Void> handler);
+
+/// 0 starting, 1 running, 2 stopping, 3 exited.
+int mwcMqsListenerStatus(Pointer<Void> handler) =>
+    _mwcMqsListenerStatus(handler);
+
 @Native<MwcMqsListenerStopFFI>(symbol: 'mwc_listener_cancel')
 external Pointer<Utf8> _MwcMqsListenerStop(Pointer<Void> handler);
 
+/// Returns `{"stopped": bool, "error": string or null}` as JSON.
 String mwcMqsListenerStop(Pointer<Void> handler) {
-  return _MwcMqsListenerStop(
-    handler,
-  ).toDartString();
+  final result = _MwcMqsListenerStop(handler);
+  try {
+    return result.toDartString();
+  } finally {
+    _freeWalletString(result);
+  }
 }
 
 @Native<CreateTransactionFFI>(symbol: 'mwc_rust_create_tx')
