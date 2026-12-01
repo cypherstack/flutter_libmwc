@@ -36,7 +36,7 @@ jobs:
           $vhdPath = $null
           while ($true) {
             if (-not $vhdPath) {
-              $vhdPath = Get-ChildItem -Path $env:LOCALAPPDATA -Recurse -Depth 5 -Filter ext4.vhdx -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+              $vhdPath = Get-ChildItem -Path 'D:\wsl' -Recurse -Depth 3 -Filter ext4.vhdx -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
               if ($vhdPath) { Add-Content -Path $log -Value "WSL disk: $vhdPath" }
             }
             $os = Get-CimInstance Win32_OperatingSystem
@@ -61,6 +61,18 @@ jobs:
             [boot]
             systemd=true
           additional-packages: curl xz-utils git ca-certificates
+
+      # C: has about 26 GB free on windows-2025 images, less than the build
+      # writes; D: has over 200 GB. Move the distribution's disk there before
+      # anything large is written.
+      - name: "Move the WSL2 distribution to D:"
+        shell: pwsh
+        run: |
+          wsl.exe --version
+          wsl.exe --shutdown
+          wsl.exe --manage Ubuntu-24.04 --move D:\wsl\Ubuntu-24.04
+          if ($LASTEXITCODE -ne 0) { "::error::wsl --manage --move failed with $LASTEXITCODE"; exit 1 }
+          Get-ChildItem D:\wsl\Ubuntu-24.04 | Format-Table Name, Length -AutoSize | Out-String
 
       - name: Install Nix inside WSL2
         shell: wsl-bash {0}
