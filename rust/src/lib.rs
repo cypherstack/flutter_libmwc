@@ -229,6 +229,44 @@ fn create_wallet_config(config: Config) -> Result<WalletConfig, Error> {
     })
 }
 
+/// Wallets made by the 5.3 plugin have a wallet_data tree created with the
+/// process umask, so on desktops with umask 002 (the Ubuntu default) its
+/// directories are group-writable, and MWC 7 refuses to open a wallet
+/// directory that group or other can write. Clear group write where we own
+/// the entry and the group is our own primary group, which is the per-user
+/// group on such systems. World-writable entries and entries owned by
+/// someone else are left alone for MWC 7 to reject.
+#[cfg(unix)]
+fn tighten_legacy_wallet_permissions(wallet_dir: &str) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use mwc_wallet_util::mwc_crates::libc;
+
+    // SAFETY: geteuid and getegid take no arguments and cannot fail.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let mut pending = vec![PathBuf::from(wallet_dir).join("wallet_data")];
+    while let Some(path) = pending.pop() {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() || meta.uid() != uid {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o020 != 0 && mode & 0o002 == 0 && meta.gid() == gid {
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & !0o020));
+        }
+        if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                pending.extend(entries.flatten().map(|entry| entry.path()));
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn tighten_legacy_wallet_permissions(_wallet_dir: &str) {}
+
 fn node_api_secret(config: &WalletConfig) -> Result<Option<Zeroizing<String>>, Error> {
     get_first_line(config.node_api_secret_path.clone())
         .map(|secret| secret.map(Zeroizing::new))
@@ -1444,6 +1482,7 @@ fn get_wallet(config: &Config) -> Result<Wallet, Error> {
             return Err(e);
         }
     };
+    tighten_legacy_wallet_permissions(&wallet_config.data_file_dir);
     let context_id = wallet_context(&wallet_config)?;
     let node_api_secret = node_api_secret(&wallet_config)?;
     let node_client = HTTPNodeClient::new(context_id, vec![wallet_config.check_node_api_http_addr.clone()], node_api_secret)
@@ -2281,6 +2320,42 @@ pub extern "C" fn mwc_listener_cancel(handler: *mut c_void) -> *mut c_char {
         None => None,
     };
     response(true, error)
+}
+
+#[cfg(all(test, unix))]
+mod legacy_permission_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &std::path::Path) -> u32 {
+        std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn group_write_is_cleared_from_a_53_wallet_tree() {
+        let root = std::env::temp_dir().join(format!("libmwc-perms-{}", Uuid::new_v4()));
+        let data = root.join("wallet_data");
+        let db = data.join("db");
+        std::fs::create_dir_all(&db).unwrap();
+        let seed = data.join("wallet.seed");
+        std::fs::write(&seed, b"{}").unwrap();
+        let shared = data.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        for (path, m) in [(&root, 0o775), (&data, 0o775), (&db, 0o775), (&seed, 0o664), (&shared, 0o777)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap();
+        }
+
+        tighten_legacy_wallet_permissions(root.to_str().unwrap());
+
+        assert_eq!(mode(&data), 0o755);
+        assert_eq!(mode(&db), 0o755);
+        assert_eq!(mode(&seed), 0o644);
+        // World-writable entries are left for MWC 7 to reject, and nothing
+        // above wallet_data is touched.
+        assert_eq!(mode(&shared), 0o777);
+        assert_eq!(mode(&root), 0o775);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 #[cfg(test)]
