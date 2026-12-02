@@ -4413,7 +4413,7 @@ dependencies = [
 [[package]]
 name = "mwc_wallet_api"
 version = "7.0.0"
-source = "git+https://github.com/cypherstack/mwc-wallet?rev=05d86756fee958fd80f151dce39ae670d4a3666d#05d86756fee958fd80f151dce39ae670d4a3666d"
+source = "git+https://github.com/cypherstack/mwc-wallet?rev=1b06566eb65ea4b06c6c0430b9891caefa2659ad#1b06566eb65ea4b06c6c0430b9891caefa2659ad"
 dependencies = [
  "mwc_wallet_config",
  "mwc_wallet_impls",
@@ -4424,7 +4424,7 @@ dependencies = [
 [[package]]
 name = "mwc_wallet_config"
 version = "7.0.0"
-source = "git+https://github.com/cypherstack/mwc-wallet?rev=05d86756fee958fd80f151dce39ae670d4a3666d#05d86756fee958fd80f151dce39ae670d4a3666d"
+source = "git+https://github.com/cypherstack/mwc-wallet?rev=1b06566eb65ea4b06c6c0430b9891caefa2659ad#1b06566eb65ea4b06c6c0430b9891caefa2659ad"
 dependencies = [
  "mwc_wallet_util",
  "thiserror 2.0.21",
@@ -4433,7 +4433,7 @@ dependencies = [
 [[package]]
 name = "mwc_wallet_controller"
 version = "7.0.0"
-source = "git+https://github.com/cypherstack/mwc-wallet?rev=05d86756fee958fd80f151dce39ae670d4a3666d#05d86756fee958fd80f151dce39ae670d4a3666d"
+source = "git+https://github.com/cypherstack/mwc-wallet?rev=1b06566eb65ea4b06c6c0430b9891caefa2659ad#1b06566eb65ea4b06c6c0430b9891caefa2659ad"
 dependencies = [
  "mwc_wallet_api",
  "mwc_wallet_config",
@@ -4446,7 +4446,7 @@ dependencies = [
 [[package]]
 name = "mwc_wallet_impls"
 version = "7.0.0"
-source = "git+https://github.com/cypherstack/mwc-wallet?rev=05d86756fee958fd80f151dce39ae670d4a3666d#05d86756fee958fd80f151dce39ae670d4a3666d"
+source = "git+https://github.com/cypherstack/mwc-wallet?rev=1b06566eb65ea4b06c6c0430b9891caefa2659ad#1b06566eb65ea4b06c6c0430b9891caefa2659ad"
 dependencies = [
  "mwc_wallet_config",
  "mwc_wallet_libwallet",
@@ -4457,7 +4457,7 @@ dependencies = [
 [[package]]
 name = "mwc_wallet_libwallet"
 version = "7.0.0"
-source = "git+https://github.com/cypherstack/mwc-wallet?rev=05d86756fee958fd80f151dce39ae670d4a3666d#05d86756fee958fd80f151dce39ae670d4a3666d"
+source = "git+https://github.com/cypherstack/mwc-wallet?rev=1b06566eb65ea4b06c6c0430b9891caefa2659ad#1b06566eb65ea4b06c6c0430b9891caefa2659ad"
 dependencies = [
  "mwc_wallet_config",
  "mwc_wallet_util",
@@ -4467,7 +4467,7 @@ dependencies = [
 [[package]]
 name = "mwc_wallet_util"
 version = "7.0.0"
-source = "git+https://github.com/cypherstack/mwc-wallet?rev=05d86756fee958fd80f151dce39ae670d4a3666d#05d86756fee958fd80f151dce39ae670d4a3666d"
+source = "git+https://github.com/cypherstack/mwc-wallet?rev=1b06566eb65ea4b06c6c0430b9891caefa2659ad#1b06566eb65ea4b06c6c0430b9891caefa2659ad"
 dependencies = [
  "bitcoin_hashes 1.2.0",
  "mwc-bch",
