@@ -1,55 +1,65 @@
-use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::os::raw::c_char;
 use std::ffi::{CString, CStr, c_void};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Mutex as StdMutex;
 use std::thread;
 use std::time::{Duration, Instant};
 use std::sync::Once;
-use rand::thread_rng;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use mwc_wallet_api::{self, Owner};
-use mwc_wallet_config::{WalletConfig, MQSConfig};
+use mwc_wallet_api::Owner;
+use mwc_wallet_config::MQSConfig;
 use mwc_wallet_libwallet::api_impl::types::{InitTxArgs, InitTxSendArgs};
 use mwc_wallet_libwallet::api_impl::owner;
+use mwc_wallet_libwallet::types::TxSession;
 use mwc_wallet_impls::{DefaultLCProvider, DefaultWalletImpl, MWCMQSAddress, Address, AddressType, HTTPNodeClient};
 
-use mwc_keychain::mnemonic;
-use mwc_wallet_util::mwc_core::global::ChainTypes;
-use mwc_wallet_util::mwc_core::global;
-use mwc_util::file::get_first_line;
+use mwc_wallet_util::mwc_keychain::mnemonic;
+use mwc_wallet_util::mwc_core::global::{self, ChainTypes};
+use mwc_wallet_util::mwc_util::file::get_first_line;
 use mwc_wallet_util::mwc_util::ZeroingString;
-use mwc_util::Mutex;
-use mwc_wallet_libwallet::{scan, wallet_lock, NodeClient, WalletInst, WalletLCProvider, Error, proof::proofaddress as proofaddress, Slate};
-use mwc_wallet_libwallet::internal;
+use mwc_wallet_util::Mutex;
+use mwc_wallet_libwallet::{wallet_lock, NodeClient, WalletInst, WalletLCProvider, Error, proof::proofaddress as proofaddress, Slate, SlateCtx};
 use mwc_wallet_controller::{controller, Error as MWCWalletControllerError};
+use mwc_wallet_util::mwc_node_workflow::context::allocate_new_context;
 
 use mwc_wallet_util::mwc_keychain::{Keychain, ExtKeychain};
 
-use mwc_util::secp::rand::Rng;
-use mwc_util::init_logger as mwc_wallet_init_logger;
-use mwc_util::logger::LoggingConfig;
-use mwc_util::secp::key::SecretKey;
-use ed25519_dalek::{PublicKey as DalekPublicKey, SecretKey as DalekSecretKey};
+use mwc_wallet_util::mwc_crates::secp::rand::{self, RngExt};
+use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
+use mwc_wallet_util::mwc_crates::zeroize::Zeroizing;
+use mwc_wallet_util::mwc_util::init_logger as mwc_wallet_init_logger;
+use mwc_wallet_util::mwc_util::logger::LoggingConfig;
+use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
+use mwc_wallet_util::mwc_crates::ed25519_dalek::{SigningKey as DalekSecretKey, VerifyingKey as DalekPublicKey};
 use android_logger::FilterBuilder;
-use mwc_wallet_impls::Subscriber;
 
 mod slatepack;
 mod strings;
+
+/// MWC 7 serializes a slate together with the network of its context, the way
+/// 5.3 did with its process-wide chain type.
+fn slate_to_json_value(context_id: u32, slate: &Slate) -> Result<serde_json::Value, Error> {
+    let slate = SlateCtx {
+        slate: slate.clone(),
+        network_name: Some(global::get_network_name(context_id)),
+    };
+    serde_json::to_value(&slate)
+        .map_err(|e| Error::GenericError(format!("Failed to serialize slate: {}", e)))
+}
 
 /// Fix slate for MWCQT compatibility by ensuring proper version and TTL settings.
 /// This function modifies the slate JSON to:
 /// 1. Set block_header_version to 1 (instead of 2) for MWCQT compatibility.
 /// 2. Add ttl_cutoff_height if missing (current height + 1440 blocks ≈ 24 hours).
 /// 3. Ensure compact_slate flag is set to true.
-fn fix_slate_for_mwcqt_compatibility(slate: &Slate, current_chain_height: Option<u64>) -> Result<String, Error> {
+fn fix_slate_for_mwcqt_compatibility(context_id: u32, slate: &Slate, current_chain_height: Option<u64>) -> Result<String, Error> {
     // Convert slate to JSON for manipulation.
-    let mut slate_json_value: serde_json::Value = serde_json::to_value(slate)
-        .map_err(|e| Error::GenericError(format!("Failed to serialize slate: {}", e)))?;
+    let mut slate_json_value = slate_to_json_value(context_id, slate)?;
 
     // Fix block_header_version for MWCQT compatibility (use version 1 instead of 2).
     if let Some(version_info) = slate_json_value.get_mut("version_info") {
@@ -183,37 +193,119 @@ impl Config {
     }
 }
 
+/// What the wallet calls need from the Dart config.
+#[derive(Clone, Debug)]
+struct WalletConfig {
+    data_file_dir: String,
+    chain_type: ChainTypes,
+    node_api_secret_path: Option<String>,
+    check_node_api_http_addr: String,
+}
+
+fn parse_chain_type(chain: &str) -> ChainTypes {
+    match chain {
+        "mainnet" => ChainTypes::Mainnet,
+        "floonet" => ChainTypes::Floonet,
+        "usertesting" => ChainTypes::UserTesting,
+        "automatedtesting" => ChainTypes::AutomatedTesting,
+        _ => ChainTypes::Floonet,
+    }
+}
+
 /*
     Create Wallet config
 */
 fn create_wallet_config(config: Config) -> Result<WalletConfig, Error> {
-    let chain_type = match config.chain.as_ref() {
-        "mainnet" => global::ChainTypes::Mainnet,
-        "floonet" => global::ChainTypes::Floonet,
-        "usertesting" => global::ChainTypes::UserTesting,
-        "automatedtesting" => global::ChainTypes::AutomatedTesting,
-        _ => global::ChainTypes::Floonet,
-    };
-
     let api_secret_path = config.wallet_dir.clone() + "/.api_secret";
     Ok(WalletConfig {
-        data_file_dir: config.wallet_dir,
-        chain_type: Some(chain_type),
-        api_listen_port: 3415,
-        api_secret_path: None,
-        node_api_secret_path: if Path::new(&api_secret_path).exists() {
+        chain_type: parse_chain_type(&config.chain),
+        node_api_secret_path: if PathBuf::from(&api_secret_path).exists() {
             Some(api_secret_path)
         } else {
             None
         },
+        data_file_dir: config.wallet_dir,
         check_node_api_http_addr: config.check_node_api_http_addr,
-        ..WalletConfig::default()
     })
+}
+
+fn node_api_secret(config: &WalletConfig) -> Result<Option<Zeroizing<String>>, Error> {
+    get_first_line(config.node_api_secret_path.clone())
+        .map(|secret| secret.map(Zeroizing::new))
+        .map_err(|e| Error::GenericError(format!("Unable to read the node API secret, {}", e)))
+}
+
+// MWC 7 keeps the chain type and other per-wallet state under a context id,
+// and a process can hold only 60 of them. Every call that names a wallet
+// directory reuses that directory's context, so opening the same wallet again
+// does not use up another one. Calls without a wallet (chain height, address
+// and slatepack checks) share one context per chain type. Contexts live as
+// long as the process: a handle Dart still holds may refer to one.
+static WALLET_CONTEXTS: StdMutex<Option<HashMap<(String, String), u32>>> = StdMutex::new(None);
+static SHARED_CONTEXTS: StdMutex<Option<HashMap<String, u32>>> = StdMutex::new(None);
+// Chain type of the last wallet used, for the calls that take no config. The
+// 5.3 library read its process-wide chain type the same way.
+static LAST_CHAIN_TYPE: StdMutex<Option<ChainTypes>> = StdMutex::new(None);
+
+fn chain_key(chain_type: ChainTypes) -> String {
+    format!("{:?}", chain_type)
+}
+
+fn new_context(chain_type: ChainTypes) -> Result<u32, Error> {
+    allocate_new_context(chain_type, None, None)
+        .map_err(|e| Error::GenericError(format!("Unable to allocate a wallet context, {}", e)))
+}
+
+fn wallet_context(config: &WalletConfig) -> Result<u32, Error> {
+    *LAST_CHAIN_TYPE.lock().unwrap() = Some(config.chain_type);
+    let key = (config.data_file_dir.clone(), chain_key(config.chain_type));
+    let mut contexts = WALLET_CONTEXTS.lock().unwrap();
+    let contexts = contexts.get_or_insert_with(HashMap::new);
+    if let Some(context_id) = contexts.get(&key) {
+        return Ok(*context_id);
+    }
+    let context_id = new_context(config.chain_type)?;
+    contexts.insert(key, context_id);
+    Ok(context_id)
+}
+
+fn shared_context(chain_type: ChainTypes) -> Result<u32, Error> {
+    let mut contexts = SHARED_CONTEXTS.lock().unwrap();
+    let contexts = contexts.get_or_insert_with(HashMap::new);
+    if let Some(context_id) = contexts.get(&chain_key(chain_type)) {
+        return Ok(*context_id);
+    }
+    let context_id = new_context(chain_type)?;
+    contexts.insert(chain_key(chain_type), context_id);
+    Ok(context_id)
+}
+
+/// A context for calls that get no config, on the chain of the last wallet
+/// used, or mainnet.
+fn default_context() -> Result<u32, Error> {
+    let chain_type = LAST_CHAIN_TYPE.lock().unwrap().unwrap_or(ChainTypes::Mainnet);
+    shared_context(chain_type)
+}
+
+fn new_secp() -> Result<Secp256k1, Error> {
+    Secp256k1::with_caps(ContextFlag::Commit)
+        .map_err(|e| Error::GenericError(format!("Unable to create a secp context, {}", e)))
+}
+
+fn wallet_context_id(wallet: &Wallet) -> Result<u32, Error> {
+    let mut w_lock = wallet.lock();
+    let lc = w_lock.lc_provider()?;
+    Ok(lc.get_context_id())
+}
+
+fn owner_api(wallet: &Wallet) -> Result<Owner<DefaultLCProvider<'static, HTTPNodeClient, ExtKeychain>, HTTPNodeClient, ExtKeychain>, Error> {
+    // No Tor configuration: Stack Wallet runs its own Tor, so the wallet never
+    // starts Arti. Sends to onion addresses fail instead.
+    Owner::new(wallet_context_id(wallet)?, wallet.clone(), None)
 }
 
 #[macro_use] extern crate log;
 extern crate android_logger;
-extern crate simplelog;
 
 use log::Level;
 use android_logger::Config as AndroidConfig;
@@ -867,7 +959,7 @@ pub fn _init_logs(config: &str) -> Result<*const c_char, Error> {
             log_file_path: format!("{}/mwc-wallet.log", config.wallet_dir),
             ..LoggingConfig::default()
         };
-        let _ = mwc_wallet_init_logger(Some(log), None);
+        let _ = mwc_wallet_init_logger(Some(&log), None);
     });
     let success_msg = CString::new("Logger initialized successfully").unwrap();
     Ok(success_msg.into_raw())
@@ -1071,10 +1163,15 @@ pub fn get_wallet_address(
     keychain_mask: Option<SecretKey>,
     _index: u32,
 ) -> String {
-    let api = Owner::new(wallet.clone(), None, None);
-    let address = api.get_mqs_address(keychain_mask.as_ref()).unwrap();
-    let public_proof_address = proofaddress::ProvableAddress::from_pub_key(&address);
-    format!("mwcmqs://{}", public_proof_address.public_key)
+    let address = || -> Result<String, Error> {
+        let api = owner_api(wallet)?;
+        let address = api.get_mqs_address(keychain_mask.as_ref())?;
+        let secp = new_secp()?;
+        let public_proof_address =
+            proofaddress::ProvableAddress::from_pub_key(&secp, api.context_id, &address)?;
+        Ok(format!("mwcmqs://{}", public_proof_address.public_key))
+    };
+    address().unwrap()
 }
 
 #[no_mangle]
@@ -1190,8 +1287,8 @@ pub fn create_wallet(config: &str, phrase: &str, password: &str, name: &str) -> 
         Some(rec_phrase),
         32,
         wallet_pass,
+        None,
         false,
-        None
     ) {
         Ok(_) => {
             "".to_string()
@@ -1206,32 +1303,14 @@ pub fn create_wallet(config: &str, phrase: &str, password: &str, name: &str) -> 
 pub fn get_wallet_secret_key_pair(
     wallet: &Wallet, keychain_mask: Option<SecretKey>, index: u32
 ) -> Result<(DalekSecretKey, DalekPublicKey), Error>{
-    let _parent_key_id = {
-        wallet_lock!(wallet, w);
-        w.parent_key_id().clone()
-    };
+    let secp = new_secp()?;
     wallet_lock!(wallet, w);
 
-    let k = match w.keychain(keychain_mask.as_ref()) {
-        Ok(keychain) => {
-            keychain
-        }
-        Err(err) => {
-            return  Err(err);
-        }
-    };
-
-    let sec_key = match proofaddress::payment_proof_address_dalek_secret(
-        &k, Some(index)
-    ) {
-        Ok(s_key) => {
-            s_key
-        }
-        Err(err) => {
-            return Err(err);
-        }
-    };
-    let pub_key = DalekPublicKey::from(&sec_key);
+    let k = w.keychain(&secp, keychain_mask.as_ref())?;
+    let sec_key = proofaddress::payment_proof_address_dalek_secret(
+        &secp, w.get_context_id(), &k, index
+    )?;
+    let pub_key = sec_key.verifying_key();
     Ok((sec_key, pub_key))
 }
 
@@ -1257,7 +1336,7 @@ pub fn get_wallet_info(
     refresh_from_node: bool,
     min_confirmations: u64
 ) -> Result<WalletInfoFormatted, Error> {
-    let api = Owner::new(wallet.clone(), None, None);
+    let api = owner_api(wallet)?;
 
     match api.retrieve_summary_info(keychain_mask.as_ref(), refresh_from_node, min_confirmations) {
         Ok((_, wallet_summary)) => {
@@ -1319,8 +1398,8 @@ pub fn recover_from_mnemonic(mnemonic: &str, password: &str, config: &Config, na
                 Some(ZeroingString::from(mnemonic)),
                 32,
                 ZeroingString::from(password),
-                false,
                 None,
+                false,
             ) {
                 Ok(_) => {
                     Ok(())
@@ -1341,19 +1420,16 @@ pub fn mnemonic() -> Result<String, mnemonic::Error> {
     let seed = create_seed(32);
     match mnemonic::from_entropy(&seed) {
         Ok(mnemonic_str) => {
-            Ok(mnemonic_str)
+            Ok(mnemonic_str.to_string())
         }, Err(e) => {
             return  Err(e);
         }
     }
 }
 
-fn create_seed(seed_length: u64) -> Vec<u8> {
-    let mut seed: Vec<u8> = vec![];
-    let mut rng = thread_rng();
-    for _ in 0..seed_length {
-        seed.push(rng.gen());
-    }
+fn create_seed(seed_length: u64) -> Zeroizing<Vec<u8>> {
+    let mut seed = Zeroizing::new(vec![0u8; seed_length as usize]);
+    rand::rng().fill(&mut seed[..]);
     seed
 }
 
@@ -1368,18 +1444,15 @@ fn get_wallet(config: &Config) -> Result<Wallet, Error> {
             return Err(e);
         }
     };
-    let target_chaintype = wallet_config.chain_type.unwrap_or(ChainTypes::Mainnet);
-    global::set_global_chain_type(target_chaintype);
-    if global::get_chain_type() != target_chaintype {
-        global::set_local_chain_type(target_chaintype);
-    };
-    let node_api_secret = get_first_line(wallet_config.node_api_secret_path.clone());
-    let node_client = HTTPNodeClient::new(vec![wallet_config.check_node_api_http_addr.clone()], node_api_secret).unwrap();
+    let context_id = wallet_context(&wallet_config)?;
+    let node_api_secret = node_api_secret(&wallet_config)?;
+    let node_client = HTTPNodeClient::new(context_id, vec![wallet_config.check_node_api_http_addr.clone()], node_api_secret)
+        .map_err(|e| Error::ClientCallback(format!("{}", e)))?;
     let wallet =  match inst_wallet::<
         DefaultLCProvider<HTTPNodeClient, ExtKeychain>,
         HTTPNodeClient,
         ExtKeychain,
-    >(wallet_config.clone(), node_client) {
+    >(context_id, wallet_config.clone(), node_client) {
         Ok(wallet_inst) => {
             wallet_inst
         }
@@ -1393,6 +1466,7 @@ fn get_wallet(config: &Config) -> Result<Wallet, Error> {
     New wallet instance
 */
 fn inst_wallet<L, C, K>(
+    context_id: u32,
     config: WalletConfig,
     node_client: C,
 ) -> Result<Arc<Mutex<Box<dyn WalletInst<'static, L, C, K>>>>, Error>
@@ -1402,7 +1476,7 @@ fn inst_wallet<L, C, K>(
         C: NodeClient + 'static,
         K: Keychain + 'static,
 {
-    let mut wallet = Box::new(DefaultWalletImpl::<'static, C>::new(node_client.clone()).unwrap())
+    let mut wallet = Box::new(DefaultWalletImpl::<'static, C>::new(context_id, node_client.clone()))
         as Box<dyn WalletInst<'static, L, C, K>>;
     let lc = match wallet.lc_provider() {
         Ok(wallet_lc) => {
@@ -1442,15 +1516,12 @@ pub fn get_chain_height(config: &str) -> Result<u64, Error> {
             return  Err(e);
         }
     };
-    // get_chain_tip reads chain type; init it here since this entry point
-    // can fire before any get_wallet call.
-    let target_chaintype = wallet_config.chain_type.unwrap_or(ChainTypes::Mainnet);
-    global::set_global_chain_type(target_chaintype);
-    if global::get_chain_type() != target_chaintype {
-        global::set_local_chain_type(target_chaintype);
-    };
-    let node_api_secret = get_first_line(wallet_config.node_api_secret_path.clone());
-    let node_client = HTTPNodeClient::new(vec![wallet_config.check_node_api_http_addr], node_api_secret)
+    // This entry point can fire before any wallet call, and the chain type
+    // lives in the context.
+    *LAST_CHAIN_TYPE.lock().unwrap() = Some(wallet_config.chain_type);
+    let context_id = shared_context(wallet_config.chain_type)?;
+    let node_api_secret = node_api_secret(&wallet_config)?;
+    let node_client = HTTPNodeClient::new(context_id, vec![wallet_config.check_node_api_http_addr], node_api_secret)
         .map_err(|e| Error::ClientCallback(format!("{}", e)))?;
     let chain_tip = node_client.get_chain_tip()?;
     Ok(chain_tip.0)
@@ -1464,7 +1535,7 @@ pub fn wallet_scan_outputs(
     wallet: &Wallet,
     keychain_mask: Option<SecretKey>,
     start_height: Option<u64>,
-    number_of_blocks_to_scan: Option<u64>
+    _number_of_blocks_to_scan: Option<u64>
 ) -> Result<String, Error> {
     let tip = {
         wallet_lock!(wallet, w);
@@ -1490,77 +1561,21 @@ pub fn wallet_scan_outputs(
         None => 1,
     };
 
-    let number_of_blocks_to_scan: u64 = match number_of_blocks_to_scan {
-        Some(h) => h,
-        None => 0,
-    };
-
-    let last_block = start_height.clone() + number_of_blocks_to_scan;
-    let end_height: u64 = match last_block.cmp(&tip) {
-        Ordering::Less => {
-            last_block
-        },
-        Ordering::Greater => {
-            tip
-        },
-        Ordering::Equal => {
-            last_block
-        }
-    };
-
-    match scan(
+    // MWC 7 scans against an anchor at the chain tip and records how far it
+    // got itself, so a scan always runs from start_height to the tip. The
+    // block count is not used, and the tip height is returned.
+    let mut secp = new_secp()?;
+    let scanned_to = owner::scan(
         wallet.clone(),
+        &mut secp,
         keychain_mask.as_ref(),
+        Some(start_height),
+        None,
         false,
-        start_height,
-        end_height,
-        &None,
         false,
-        true
-    ) {
-        Ok(_) => {
-
-
-            let parent_key_id = {
-                wallet_lock!(wallet, w);
-                w.parent_key_id().clone()
-            };
-
-            {
-                wallet_lock!(wallet, w);
-                let mut batch = match w.batch(keychain_mask.as_ref()) {
-                    Ok(wallet_output_batch) => {
-                        wallet_output_batch
-                    }
-                    Err(err) => {
-                        return Err(err);
-                    }
-                };
-                match batch.save_last_confirmed_height(&parent_key_id, end_height) {
-                    Ok(_) => {
-                        ()
-                    }
-                    Err(err) => {
-                        return  Err(err);
-                    }
-                };
-                match batch.commit() {
-                    Ok(_) => {
-                        ()
-                    }
-                    Err(err) => {
-                        return  Err(err);
-                    }
-                }
-            };
-
-
-            let result = end_height;
-            Ok(serde_json::to_string(&result).unwrap())
-        }, Err(e) => {
-            return  Err(e);
-        }
-    }
+        None,
+    )?;
+    Ok(serde_json::to_string(&scanned_to).unwrap())
 }
 
 
@@ -1583,6 +1598,7 @@ pub fn tx_strategies(
 ) -> Result<String, Error> {
 
     let mut result = vec![];
+    let mut secp = new_secp()?;
     wallet_lock!(wallet, w);
 
     let args = InitTxArgs {
@@ -1597,7 +1613,7 @@ pub fn tx_strategies(
         ..Default::default()
     };
 
-    match owner::init_send_tx(&mut **w, keychain_mask.as_ref(), &args, false, 1) {
+    match owner::init_send_tx(&mut **w, &mut secp, keychain_mask.as_ref(), &mut None, &args, 1) {
         Ok(slate) => {
             result.push(Strategy {
                 selection_strategy_is_use_all: false,
@@ -1618,23 +1634,38 @@ pub fn txs_get(
     keychain_mask: Option<SecretKey>,
     refresh_from_node: bool,
 ) -> Result<String, Error> {
-    let api = Owner::new(wallet.clone(), None, None);
+    let api = owner_api(wallet)?;
     let txs = match api.retrieve_txs(
         keychain_mask.as_ref(),
         refresh_from_node,
         None,
         None,
-        None
+        None,
+        None,
     ) {
-        Ok((_, tx_entries)) => {
+        Ok((_, _, tx_entries)) => {
             tx_entries
         }, Err(e) => {
             return  Err(e);
         }
     };
 
-    let result = txs;
-    Ok(serde_json::to_string(&result).unwrap())
+    Ok(tx_log_entries_json(&txs))
+}
+
+/// Serializes transaction log entries the way the 5.3 library did. MWC 7
+/// dropped the unused `payment_proof` field; it is put back as null so the
+/// JSON keeps its shape.
+fn tx_log_entries_json(txs: &[mwc_wallet_libwallet::TxLogEntry]) -> String {
+    let mut value = serde_json::to_value(txs).unwrap();
+    if let Some(entries) = value.as_array_mut() {
+        for entry in entries {
+            if let Some(entry) = entry.as_object_mut() {
+                entry.entry("payment_proof").or_insert(serde_json::Value::Null);
+            }
+        }
+    }
+    serde_json::to_string(&value).unwrap()
 }
 
 /*
@@ -1650,8 +1681,7 @@ pub fn tx_create(
     address: &str,
     note: &str,
 ) -> Result<String, Error> {
-    let owner_api = Owner::new(wallet.clone(), None, None);
-    //let mwcmqs_conf = serde_json::from_str::<MQSConfig>(mwcmqs_config).unwrap();
+    let owner_api = owner_api(wallet)?;
 
     let message = match note {
         "" => None,
@@ -1666,7 +1696,7 @@ pub fn tx_create(
         post_tx: true,
         fluff: true
     };
-    
+
     let args = InitTxArgs {
         src_acct_name: Some("default".to_string()),
         amount,
@@ -1679,17 +1709,17 @@ pub fn tx_create(
         ..Default::default()
     };
 
-
-    match owner_api.init_send_tx(keychain_mask.as_ref(), &args, 1) {
+    // No TxSession: every step is stored as it happens, as in 5.3.
+    match owner_api.init_send_tx(keychain_mask.as_ref(), None, &args, 1) {
         Ok(slate)=> {
-            // debug!("SLATE SEND RESPONSE IS  {:?}", slate);
             //Get transaction for the slate, we will use type to determing if we should finalize or receive tx
             let txs = match owner_api.retrieve_txs(
                 keychain_mask.as_ref(),
                 false,
                 None,
                 Some(slate.id),
-                None
+                None,
+                None,
             ) {
                 Ok(txs_result) => {
                     txs_result
@@ -1708,8 +1738,8 @@ pub fn tx_create(
             };
 
             let final_result = (
-                serde_json::to_string(&txs.1).unwrap(),
-                fix_slate_for_mwcqt_compatibility(&slate, current_height)?
+                tx_log_entries_json(&txs.2),
+                fix_slate_for_mwcqt_compatibility(wallet_context_id(wallet)?, &slate, current_height)?
             );
             let str_result = serde_json::to_string(&final_result).unwrap();
             Ok(str_result)
@@ -1724,7 +1754,7 @@ pub fn tx_create(
     Cancel tx by id
 */
 pub fn tx_cancel(wallet: &Wallet, keychain_mask: Option<SecretKey>, tx_slate_id: Uuid) -> Result<String, Error> {
-    let api = Owner::new(wallet.clone(), None, None);
+    let api = owner_api(wallet)?;
     match  api.cancel_tx(keychain_mask.as_ref(), None, Some(tx_slate_id)) {
         Ok(_) => {
             Ok("cancelled".to_owned())
@@ -1738,10 +1768,10 @@ pub fn tx_cancel(wallet: &Wallet, keychain_mask: Option<SecretKey>, tx_slate_id:
     Get transaction by slate id
 */
 pub fn tx_get(wallet: &Wallet, refresh_from_node: bool, tx_slate_id: &str) -> Result<String, Error> {
-    let api = Owner::new(wallet.clone(), None, None);
+    let api = owner_api(wallet)?;
     let uuid = Uuid::parse_str(tx_slate_id).map_err(|e| MWCWalletControllerError::GenericError(e.to_string())).unwrap();
-    let txs = api.retrieve_txs(None, refresh_from_node, None, Some(uuid), None).unwrap();
-    Ok(serde_json::to_string(&txs.1).unwrap())
+    let txs = api.retrieve_txs(None, refresh_from_node, None, Some(uuid), None, None).unwrap();
+    Ok(tx_log_entries_json(&txs.2))
 }
 
 pub fn convert_deci_to_nano(amount: f64) -> u64 {
@@ -1778,6 +1808,7 @@ pub fn open_wallet(config_json: &str, password: &str) -> Result<(Wallet, Option<
             return  Err(err);
         }
     };
+    let secp = new_secp()?;
     let mut secret_key = None;
     let mut opened = false;
     {
@@ -1786,9 +1817,9 @@ pub fn open_wallet(config_json: &str, password: &str) -> Result<(Wallet, Option<
         if let Ok(exists_wallet) = lc.wallet_exists(None, None) {
             if exists_wallet {
                 let temp = match lc.open_wallet(
+                    &secp,
                     None,
                     ZeroingString::from(password),
-                    false,
                     false,
                     None) {
                     Ok(tmp_key) => {
@@ -1846,17 +1877,15 @@ pub fn close_wallet(wallet: &Wallet) -> Result<String, Error> {
 }
 
 pub fn validate_address(str_address: &str) -> bool {
-    match MWCMQSAddress::from_str(str_address) {
-        Ok(addr) => {
-            if addr.address_type() == AddressType::MWCMQS {
-                return true;
-            }
-            false
-        }
-        Err(_) => {
-            false
-        }
-    }
+    let check = || -> Result<bool, Error> {
+        let context_id = default_context()?;
+        let secp = new_secp()?;
+        Ok(match MWCMQSAddress::from_str(&secp, context_id, str_address) {
+            Ok(addr) => addr.address_type() == AddressType::MWCMQS,
+            Err(_) => false,
+        })
+    };
+    check().unwrap_or(false)
 }
 
 pub fn delete_wallet(config: Config) -> Result<String, Error> {
@@ -1872,7 +1901,7 @@ pub fn delete_wallet(config: Config) -> Result<String, Error> {
     };
     //First close the wallet
     if let Ok(_) = close_wallet(&wallet) {
-        let api = Owner::new(wallet.clone(), None, None);
+        let api = owner_api(&wallet)?;
         match api.delete_wallet(None) {
             Ok(_) => {
                 result.push_str("deleted");
@@ -1898,7 +1927,7 @@ pub fn tx_send_http(
     amount: u64,
     address: &str,
 ) -> Result<String, Error>{
-    let api = Owner::new(wallet.clone(), None, None);
+    let api = owner_api(wallet)?;
     let message = match message {
         "" => None,
         _ => Some(message.to_string()),
@@ -1924,7 +1953,7 @@ pub fn tx_send_http(
         ..Default::default()
     };
 
-    match api.init_send_tx(keychain_mask.as_ref(), &args, 1) {
+    match api.init_send_tx(keychain_mask.as_ref(), None, &args, 1) {
         Ok(slate) => {
             println!("{}", "CREATE_TX_SUCCESS");
             //Get transaction for slate, for UI display
@@ -1933,7 +1962,8 @@ pub fn tx_send_http(
                 false,
                 None,
                 Some(slate.id),
-                None
+                None,
+                None,
             ) {
                 Ok(txs_result) => {
                     txs_result
@@ -1952,8 +1982,8 @@ pub fn tx_send_http(
             };
 
             let tx_data = (
-                serde_json::to_string(&txs.1).unwrap(),
-                fix_slate_for_mwcqt_compatibility(&slate, current_height)?
+                tx_log_entries_json(&txs.2),
+                fix_slate_for_mwcqt_compatibility(wallet_context_id(wallet)?, &slate, current_height)?
             );
             let str_tx_data = serde_json::to_string(&tx_data).unwrap();
             Ok(str_tx_data)
@@ -1973,6 +2003,8 @@ pub fn tx_send_http(
 struct MwcMqsListener {
     id: u64,
     cancelled: Arc<AtomicBool>,
+    // The wallet's context id, once the worker has read it; 0 before.
+    context: Arc<AtomicU64>,
     worker_done: Arc<AtomicBool>,
     worker: StdMutex<Option<thread::JoinHandle<Result<(), String>>>>,
     watcher: StdMutex<Option<thread::JoinHandle<()>>>,
@@ -2033,14 +2065,9 @@ fn run_mwcmqs_listener(
     wallet_data: &str,
     mwcmqs_config: &str,
     cancelled: &AtomicBool,
+    context: &AtomicU64,
 ) -> Result<(), String> {
     install_panic_hook();
-    // The listener runs on a fresh thread; seed CHAIN_TYPE for it.
-    let target_chaintype = ChainTypes::Mainnet;
-    global::set_global_chain_type(target_chaintype);
-    if global::get_chain_type() != target_chaintype {
-        global::set_local_chain_type(target_chaintype);
-    }
     let (wlt, sek_key): (u64, Option<SecretKey>) =
         serde_json::from_str(wallet_data).map_err(|e| e.to_string())?;
     let mwcmqs_conf =
@@ -2049,16 +2076,19 @@ fn run_mwcmqs_listener(
     if cancelled.load(AtomicOrdering::SeqCst) {
         return Err("MWCMQS listener start was cancelled".to_string());
     }
-    // Only this process's one listener registers a broker, and the previous
-    // one has finished, so anything registered is left over: a broker whose
-    // thread ended before it was registered, or died without clearing its
-    // flag. Upstream refuses to start while any broker is registered.
-    if let Some((_, mut stale)) = mwc_wallet_impls::adapters::get_mwcmqs_brocker() {
-        stale.stop();
-    }
 
     unsafe {
         ensure_wallet!(wlt, wallet);
+        let context_id = wallet_context_id(wallet).map_err(|e| e.to_string())?;
+        context.store(context_id as u64, AtomicOrdering::SeqCst);
+        // Only this process's one listener registers a broker, and the
+        // previous one has finished, so anything registered under this
+        // context is left over. Upstream refuses to start while one is.
+        let _ = mwc_wallet_impls::adapters::reset_mwcmqs_brocker(context_id);
+        if cancelled.load(AtomicOrdering::SeqCst) {
+            return Err("MWCMQS listener start was cancelled".to_string());
+        }
+        // Waits until the broker thread ends.
         controller::init_start_mwcmqs_listener(
             wallet.clone(),
             mwcmqs_conf,
@@ -2066,14 +2096,9 @@ fn run_mwcmqs_listener(
             true,
         )
         .map_err(|e| format!("Error starting MWCMQS listener: {}", e))?;
+        let _ = mwc_wallet_impls::adapters::reset_mwcmqs_brocker(context_id);
     }
 
-    // The broker thread has ended, normally or by panic. A panic leaves the
-    // broker flagged running and registered, and a broker that ended before
-    // it was registered stays registered too, so clear it unconditionally.
-    if let Some((_, mut stale)) = mwc_wallet_impls::adapters::get_mwcmqs_brocker() {
-        stale.stop();
-    }
     if cancelled.load(AtomicOrdering::SeqCst) {
         Ok(())
     } else {
@@ -2089,26 +2114,21 @@ fn run_mwcmqs_listener(
 // registration is cleared: its thread can still mark it running if it had
 // not reached its loop when it was stopped. While this worker runs no other
 // listener can be started, so clearing the registry again is safe.
-fn watch_mwcmqs_listener(cancelled: &AtomicBool, worker_done: &AtomicBool) {
-    let mut subscriber = None;
+fn watch_mwcmqs_listener(cancelled: &AtomicBool, worker_done: &AtomicBool, context: &AtomicU64) {
     let mut last_stop: Option<Instant> = None;
     while !worker_done.load(AtomicOrdering::SeqCst) {
         if !cancelled.load(AtomicOrdering::SeqCst) {
             thread::park();
             continue;
         }
-        if let Some((_, registered)) = mwc_wallet_impls::adapters::get_mwcmqs_brocker() {
-            subscriber = Some(registered);
-        }
-        if let Some(subscriber) = subscriber.as_mut() {
-            let wake_due = last_stop
-                .map_or(true, |stopped| stopped.elapsed() >= MWCMQS_LISTENER_WAKE_INTERVAL);
-            // `stop` clears the local broker even when the relay request it
-            // sends first fails, so its result is not checked.
-            if subscriber.is_running() || wake_due {
-                subscriber.stop();
-                last_stop = Some(Instant::now());
-            }
+        let context_id = context.load(AtomicOrdering::SeqCst) as u32;
+        let wake_due = last_stop
+            .map_or(true, |stopped| stopped.elapsed() >= MWCMQS_LISTENER_WAKE_INTERVAL);
+        // The worker may still be starting the broker when it is cancelled,
+        // so stop it again until the worker ends.
+        if context_id != 0 && wake_due {
+            let _ = mwc_wallet_impls::adapters::reset_mwcmqs_brocker(context_id);
+            last_stop = Some(Instant::now());
         }
         thread::park_timeout(MWCMQS_LISTENER_POLL);
     }
@@ -2133,12 +2153,14 @@ pub unsafe extern "C" fn mwc_rust_mwcmqs_listener_start(
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_done = Arc::new(AtomicBool::new(false));
+    let context = Arc::new(AtomicU64::new(0));
 
     let watcher_cancelled = cancelled.clone();
     let watcher_done = worker_done.clone();
+    let watcher_context = context.clone();
     let watcher = match thread::Builder::new()
         .name("mwcmqs-listener-stop".to_string())
-        .spawn(move || watch_mwcmqs_listener(&watcher_cancelled, &watcher_done))
+        .spawn(move || watch_mwcmqs_listener(&watcher_cancelled, &watcher_done, &watcher_context))
     {
         Ok(watcher) => watcher,
         Err(_) => return std::ptr::null_mut(),
@@ -2146,12 +2168,13 @@ pub unsafe extern "C" fn mwc_rust_mwcmqs_listener_start(
     let watcher_thread = watcher.thread().clone();
 
     let worker_cancelled = cancelled.clone();
+    let worker_context = context.clone();
     let done = WorkerDone(worker_done.clone(), watcher_thread.clone());
     let worker = thread::Builder::new()
         .name("mwcmqs-listener".to_string())
         .spawn(move || {
             let _done = done;
-            run_mwcmqs_listener(&wallet_data, &mwcmqs_config, &worker_cancelled)
+            run_mwcmqs_listener(&wallet_data, &mwcmqs_config, &worker_cancelled, &worker_context)
         });
     let worker = match worker {
         Ok(worker) => worker,
@@ -2167,6 +2190,7 @@ pub unsafe extern "C" fn mwc_rust_mwcmqs_listener_start(
     *slot = Some(Arc::new(MwcMqsListener {
         id,
         cancelled,
+        context,
         worker_done,
         worker: StdMutex::new(Some(worker)),
         watcher: StdMutex::new(Some(watcher)),
@@ -2194,12 +2218,14 @@ pub extern "C" fn mwc_rust_mwcmqs_listener_status(handler: *mut c_void) -> i32 {
         Some(listener) => listener,
         None => return MWCMQS_LISTENER_EXITED,
     };
+    let context_id = listener.context.load(AtomicOrdering::SeqCst) as u32;
     if listener.worker_done.load(AtomicOrdering::SeqCst) {
         MWCMQS_LISTENER_EXITED
     } else if listener.cancelled.load(AtomicOrdering::SeqCst) {
         MWCMQS_LISTENER_STOPPING
-    } else if mwc_wallet_impls::adapters::get_mwcmqs_brocker()
-        .map_or(false, |(_, subscriber)| subscriber.is_running())
+    } else if context_id != 0
+        && mwc_wallet_impls::adapters::get_mwcmqs_brocker(context_id)
+            .map_or(false, |(_, subscriber)| subscriber.is_mqs_running())
     {
         MWCMQS_LISTENER_RUNNING
     } else {
@@ -2487,38 +2513,49 @@ fn _tx_receive_core(
     keychain_mask: Option<SecretKey>,
     slate_json: &str,
 ) -> Result<String, Error> {
+    let context_id = wallet_context_id(wallet)?;
     // Inflate & upgrade slate
-    let mut slate = Slate::deserialize_upgrade_plain(slate_json)?;
+    let slate = Slate::deserialize_upgrade_plain(context_id, slate_json)?;
 
     // Use libwallet foreign receive directly (matches mwc713).
     // Scope the wallet lock guard so it is released before Owner API calls
     // to avoid deadlocks.
     let updated_slate = {
+        let mut secp = new_secp()?;
         wallet_lock!(wallet, w);
         let dest_acct_name: Option<String> = None; // or Some("default".to_string())
+        let mut tx_session = TxSession::new();
         let received = mwc_wallet_libwallet::foreign::receive_tx(
             &mut **w,
+            &mut secp,
             keychain_mask.as_ref(),
-            &mut slate,
+            &mut tx_session,
+            &slate,
             None,                 // address
-            None,                 // key_id
+            None,                 // authenticated sender
             None,                 // output_amounts
             &dest_acct_name,      // dest account name
             None,                 // message
-            false,                // use_test_rng = false
-            true,                 // update_current_height = true
+            true,                 // refresh_from_node
         )?;
+        // MWC 7 keeps a receive in memory until the caller saves it. The
+        // response slate goes back to Dart, which sends it later, so store the
+        // context, outputs and log entry now, as 5.3 did.
+        if !tx_session.is_empty() {
+            tx_session.save_tx_data(&secp, &mut **w, keychain_mask.as_ref(), &received.0.id)?;
+        }
         received.0
     };
 
     // Build the same composite tuple shape as init_send does: (txs_json, slate_json)
-    let owner_api = Owner::new(wallet.clone(), None, None);
+    let owner_api = owner_api(wallet)?;
     let txs = owner_api.retrieve_txs(
         keychain_mask.as_ref(),
         false,                 // refresh_from_node
         None,                  // tx_id
         Some(updated_slate.id),// tx_slate_id
-        None                   // include_cancelled
+        None,                  // query args
+        None,                  // show_last_four_days
     )?;
 
     // Get current chain height for proper TTL calculation.
@@ -2531,8 +2568,8 @@ fn _tx_receive_core(
     };
 
     let pair = (
-        serde_json::to_string(&txs.1).unwrap(),
-        fix_slate_for_mwcqt_compatibility(&updated_slate, current_height)?,
+        tx_log_entries_json(&txs.2),
+        fix_slate_for_mwcqt_compatibility(wallet_context_id(wallet)?, &updated_slate, current_height)?,
     );
     Ok(serde_json::to_string(&pair).unwrap())
 }
@@ -2542,18 +2579,20 @@ fn _tx_finalize_core(
     keychain_mask: Option<SecretKey>,
     slate_json: &str,
 ) -> Result<(String, bool), Error> {
+    let context_id = wallet_context_id(wallet)?;
     // Inflate & upgrade slate
-    let slate = Slate::deserialize_upgrade_plain(slate_json)?;
+    let slate = Slate::deserialize_upgrade_plain(context_id, slate_json)?;
 
-    // Finalize the transaction.
-    let owner_api = Owner::new(wallet.clone(), None, None);
-    let finalized = owner_api.finalize_tx(keychain_mask.as_ref(), &slate)?;
+    // Finalize the transaction. Without a TxSession the stored context is
+    // used and the finalized transaction is stored right away.
+    let owner_api = owner_api(wallet)?;
+    let finalized = owner_api.finalize_tx(keychain_mask.as_ref(), None, &slate, true)?;
 
     // Post the finalized transaction to the network via node client.
     let posted = {
         wallet_lock!(wallet, w);
         if let Some(ref tx) = finalized.tx {
-            match w.w2n_client().post_tx(tx, true) {
+            match owner::post_tx(w.get_context_id(), w.w2n_client(), tx, true) {
                 Ok(_) => {
                     debug!("Transaction posted (broadcast) for mining");
                     true
@@ -2575,7 +2614,8 @@ fn _tx_finalize_core(
         false,                 // refresh_from_node
         None,                  // tx_id
         Some(finalized.id),    // tx_slate_id
-        None                   // include_cancelled
+        None,                  // query args
+        None,                  // show_last_four_days
     )?;
 
     // Get current chain height for proper TTL calculation.
@@ -2588,8 +2628,8 @@ fn _tx_finalize_core(
     };
 
     let pair = (
-        serde_json::to_string(&txs.1).unwrap(),
-        fix_slate_for_mwcqt_compatibility(&finalized, current_height)?,
+        tx_log_entries_json(&txs.2),
+        fix_slate_for_mwcqt_compatibility(wallet_context_id(wallet)?, &finalized, current_height)?,
     );
     Ok((serde_json::to_string(&pair).unwrap(), posted))
 }
@@ -2703,7 +2743,7 @@ fn _tx_init_core(
     message: &str,
     amount: u64,
 ) -> Result<String, Error> {
-    let api = Owner::new(wallet.clone(), None, None);
+    let api = owner_api(wallet)?;
     let message_opt = if message.is_empty() { None } else { Some(message.to_string()) };
 
     let args = InitTxArgs {
@@ -2718,22 +2758,20 @@ fn _tx_init_core(
         ..Default::default()
     };
 
-    let slate = api.init_send_tx(keychain_mask.as_ref(), &args, 1)?;
+    // Without a TxSession, init_send_tx stores the context and the log entry
+    // right away, and tx_lock_outputs stores the locks: the slatepack goes out
+    // now and comes back in a later call.
+    let slate = api.init_send_tx(keychain_mask.as_ref(), None, &args, 1)?;
 
     // Lock selected outputs to preserve context for finalize (mirrors mwc713 file/offline flow).
-    {
-        wallet_lock!(wallet, w);
-        // Lock selected outputs to preserve TX context prior to sending S1.
-        // Address tag is informational.
-        mwc_wallet_libwallet::owner::tx_lock_outputs(
-            &mut **w,
-            None,
-            &slate,
-            Some("offline".to_string()),
-            0,
-            false,
-        )?;
-    }
+    // Address tag is informational.
+    api.tx_lock_outputs(
+        keychain_mask.as_ref(),
+        None,
+        &slate,
+        Some("offline".to_string()),
+        0,
+    )?;
 
     // Get current chain height for proper TTL calculation.
     let current_height = {
@@ -2744,7 +2782,7 @@ fn _tx_init_core(
         }
     };
 
-    fix_slate_for_mwcqt_compatibility(&slate, current_height)
+    fix_slate_for_mwcqt_compatibility(wallet_context_id(wallet)?, &slate, current_height)
 }
 
 unsafe fn _encode_slatepack_enhanced(
