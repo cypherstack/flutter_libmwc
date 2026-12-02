@@ -12,12 +12,12 @@ uuid = { version = "1", features = ["serde", "v4"] }
 android_logger = "0.11.0"
 
 # MWC 7.0.0 plus our patches (cypherstack/mwc-wallet branch silent-7).
-mwc_wallet_api = { git = "https://github.com/cypherstack/mwc-wallet", rev = "4923b835e34e8091c36daae084fb65c955b1520a" }
-mwc_wallet_impls = { git = "https://github.com/cypherstack/mwc-wallet", rev = "4923b835e34e8091c36daae084fb65c955b1520a" }
-mwc_wallet_libwallet = { git = "https://github.com/cypherstack/mwc-wallet", rev = "4923b835e34e8091c36daae084fb65c955b1520a" }
-mwc_wallet_config = { git = "https://github.com/cypherstack/mwc-wallet", rev = "4923b835e34e8091c36daae084fb65c955b1520a" }
-mwc_wallet_util = { git = "https://github.com/cypherstack/mwc-wallet", rev = "4923b835e34e8091c36daae084fb65c955b1520a" }
-mwc_wallet_controller = { git = "https://github.com/cypherstack/mwc-wallet", rev = "4923b835e34e8091c36daae084fb65c955b1520a" }
+mwc_wallet_api = { git = "https://github.com/cypherstack/mwc-wallet", rev = "05d86756fee958fd80f151dce39ae670d4a3666d" }
+mwc_wallet_impls = { git = "https://github.com/cypherstack/mwc-wallet", rev = "05d86756fee958fd80f151dce39ae670d4a3666d" }
+mwc_wallet_libwallet = { git = "https://github.com/cypherstack/mwc-wallet", rev = "05d86756fee958fd80f151dce39ae670d4a3666d" }
+mwc_wallet_config = { git = "https://github.com/cypherstack/mwc-wallet", rev = "05d86756fee958fd80f151dce39ae670d4a3666d" }
+mwc_wallet_util = { git = "https://github.com/cypherstack/mwc-wallet", rev = "05d86756fee958fd80f151dce39ae670d4a3666d" }
+mwc_wallet_controller = { git = "https://github.com/cypherstack/mwc-wallet", rev = "05d86756fee958fd80f151dce39ae670d4a3666d" }
 
 # We never call openssl ourselves. Built from source where native-tls uses
 # OpenSSL (Linux, Android) instead of looking for a system copy; Apple and
