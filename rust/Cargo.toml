@@ -5,46 +5,19 @@ edition = '2021'
 rust-version = "1.90"
 
 [dependencies]
-clap = { version = "2.31", features = ["yaml"] }
-rpassword = "2.0.0"
-ctrlc = { version = "3.1", features = ["termination"] }
-jni = { version = "0.10.2", default-features = false, optional = true }
-failure = "0.1.8"
-failure_derive = "0.1.8"
-prettytable-rs = "0.7"
 log = "0.4"
-uuid = { version = "0.8", features = ["serde", "v4"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
-serde_derive = "1"
-simplelog = "^0.7.4"
-zeroize = { version = "1.1.0", features = ["derive"] }
-rand = "0.6"
-reqwest = { version = "0.11", features = ["blocking", "json"] }
-rustc-serialize = "0.3.24"
+uuid = { version = "1", features = ["serde", "v4"] }
 android_logger = "0.11.0"
-chrono = "0.4.24"
-ed25519-dalek = "1.0.0-pre.4"
 
-mwc_keychain = { git = "https://github.com/cypherstack/mwc-node", subdir = "keychain", tag = "5.3.7" }
-mwc_util = { git = "https://github.com/cypherstack/mwc-node", subdir = "util", tag = "5.3.7" }
-mwc_core = { git = "https://github.com/cypherstack/mwc-node", subdir = "core", tag = "5.3.7" }
-
-mwc_wallet_api = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "api", branch = "silent" }
-mwc_wallet_impls = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "impls", branch = "silent" }
-mwc_wallet_libwallet = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "libwallet", branch = "silent" }
-mwc_wallet_config = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "config", branch = "silent" }
-mwc_wallet_util = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "util", branch = "silent" }
-mwc_wallet_controller = { git = "https://github.com/cypherstack/mwc-wallet", subdir = "controller", branch = "silent" }
-
-url = "2.1.0"
-futures = "0.3.15"
-tokio-tungstenite = "0.21.0"
-tungstenite = { version = "0.21", default-features = false }
-tokio = { version = "0.2.0", features = ["full"]}
-websocket = "0.21.1"
-ws = "0.9.2"
-
+# MWC 7.0.0 plus our patches (cypherstack/mwc-wallet branch silent-7).
+mwc_wallet_api = { git = "https://github.com/cypherstack/mwc-wallet", rev = "1b06566eb65ea4b06c6c0430b9891caefa2659ad" }
+mwc_wallet_impls = { git = "https://github.com/cypherstack/mwc-wallet", rev = "1b06566eb65ea4b06c6c0430b9891caefa2659ad" }
+mwc_wallet_libwallet = { git = "https://github.com/cypherstack/mwc-wallet", rev = "1b06566eb65ea4b06c6c0430b9891caefa2659ad" }
+mwc_wallet_config = { git = "https://github.com/cypherstack/mwc-wallet", rev = "1b06566eb65ea4b06c6c0430b9891caefa2659ad" }
+mwc_wallet_util = { git = "https://github.com/cypherstack/mwc-wallet", rev = "1b06566eb65ea4b06c6c0430b9891caefa2659ad" }
+mwc_wallet_controller = { git = "https://github.com/cypherstack/mwc-wallet", rev = "1b06566eb65ea4b06c6c0430b9891caefa2659ad" }
 
 # We never call openssl ourselves. Built from source where native-tls uses
 # OpenSSL (Linux, Android) instead of looking for a system copy; Apple and
@@ -58,31 +31,20 @@ crate-type = ["staticlib", "cdylib"]
 
 [patch.crates-io]
 liblmdb-sys = { git = "https://github.com/i1skn/lmdb-rs" }
+# mwc-node vendors tor-ptmgr; the wallet workspace patches it the same way.
+tor-ptmgr = { git = "https://github.com/cypherstack/mwc-node", tag = "7.2.0" }
 
-[patch."https://github.com/mwcproject/rust-libp2p"]
-mwc-libp2p = { git = "https://github.com/cypherstack/rust-libp2p" }
-
-[patch."https://github.com/mwcproject/wagyu-ethereum"]
-mwc-wagyu-ethereum = { git = "https://github.com/cypherstack/wagyu-ethereum" }
-
-[patch."https://github.com/mwcproject/rust-bch"]
-mwc-bch = { git = "https://github.com/cypherstack/rust-bch" }
-
-[patch."https://github.com/mwcproject/wagyu-model"]
-mwc-wagyu-model = { git = "https://github.com/cypherstack/wagyu-model" }
-
-[patch."https://github.com/mwcproject/rust-web3"]
-mwc-web3 = { git = "https://github.com/cypherstack/rust-web3" }
-
-[patch."https://github.com/mwcproject/librustzcash"]
-mwc-zcash_primitives = { git = "https://github.com/cypherstack/librustzcash", subdir = "zcash_primitives" }
-
+# The wallet crates name mwcproject/mwc-node; build them against our copy of
+# the same tag.
 [patch."https://github.com/mwcproject/mwc-node"]
-mwc_api = { git = "https://github.com/cypherstack/mwc-node", subdir = "api", tag = "5.3.7" }
-mwc_chain = { git = "https://github.com/cypherstack/mwc-node", subdir = "chain", tag = "5.3.7" }
-mwc_core = { git = "https://github.com/cypherstack/mwc-node", subdir = "core", tag = "5.3.7" }
-mwc_keychain = { git = "https://github.com/cypherstack/mwc-node", subdir = "keychain", tag = "5.3.7" }
-mwc_p2p = { git = "https://github.com/cypherstack/mwc-node", subdir = "p2p", tag = "5.3.7", features = ["libp2p"] }
-mwc_store = { git = "https://github.com/cypherstack/mwc-node", subdir = "store", tag = "5.3.7" }
-mwc_util = { git = "https://github.com/cypherstack/mwc-node", subdir = "util", tag = "5.3.7" }
-mwc_pool = { git = "https://github.com/cypherstack/mwc-node", subdir = "pool", tag = "5.3.7" }
+mwc_api = { git = "https://github.com/cypherstack/mwc-node", tag = "7.2.0" }
+mwc_chain = { git = "https://github.com/cypherstack/mwc-node", tag = "7.2.0" }
+mwc_config = { git = "https://github.com/cypherstack/mwc-node", tag = "7.2.0" }
+mwc_core = { git = "https://github.com/cypherstack/mwc-node", tag = "7.2.0" }
+mwc_crates = { git = "https://github.com/cypherstack/mwc-node", tag = "7.2.0" }
+mwc_keychain = { git = "https://github.com/cypherstack/mwc-node", tag = "7.2.0" }
+mwc_node_lib = { git = "https://github.com/cypherstack/mwc-node", tag = "7.2.0" }
+mwc_node_workflow = { git = "https://github.com/cypherstack/mwc-node", tag = "7.2.0" }
+mwc_p2p = { git = "https://github.com/cypherstack/mwc-node", tag = "7.2.0" }
+mwc_store = { git = "https://github.com/cypherstack/mwc-node", tag = "7.2.0" }
+mwc_util = { git = "https://github.com/cypherstack/mwc-node", tag = "7.2.0" }

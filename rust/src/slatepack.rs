@@ -1,11 +1,13 @@
 use std::sync::Arc;
-use mwc_util::Mutex;
+use mwc_wallet_util::Mutex;
 use mwc_wallet_impls::{DefaultLCProvider, HTTPNodeClient};
 use mwc_wallet_libwallet::{Error, WalletInst, Slate, SlateVersion, SlatePurpose};
 use mwc_wallet_libwallet::slatepack::Slatepacker;
-use mwc_keychain::ExtKeychain;
-use ed25519_dalek::{PublicKey as DalekPublicKey, SecretKey as DalekSecretKey};
-use mwc_util::secp::Secp256k1;
+use mwc_wallet_util::mwc_keychain::ExtKeychain;
+use mwc_wallet_util::mwc_crates::ed25519_dalek::{SigningKey as DalekSecretKey, VerifyingKey as DalekPublicKey};
+use mwc_wallet_util::mwc_util::{from_hex, to_hex};
+
+use crate::{default_context, new_secp, slate_to_json_value, wallet_context_id};
 
 /// Wallet type (same as in wallet.rs).
 pub type Wallet = Arc<
@@ -55,15 +57,23 @@ pub fn encode_slatepack_with_keys(
     recipient_address: Option<&str>,
     sender_secret: Option<&DalekSecretKey>,
 ) -> Result<String, Error> {
+    encode_slatepack_in_context(default_context()?, slate_json, recipient_address, sender_secret)
+}
+
+fn encode_slatepack_in_context(
+    context_id: u32,
+    slate_json: &str,
+    recipient_address: Option<&str>,
+    sender_secret: Option<&DalekSecretKey>,
+) -> Result<String, Error> {
     // Deserialize the slate to validate it.
-    let mut slate = Slate::deserialize_upgrade_plain(slate_json)?;
+    let mut slate = Slate::deserialize_upgrade_plain(context_id, slate_json)?;
     // Ensure compact model for Slatepack SP encoding (required by mwc713/MWCQT).
     // Many call sites produce a full slate; SP requires compact.
     slate.compact_slate = true;
 
     // Fix slate for MWCQT compatibility: convert to JSON, modify, and re-parse.
-    let mut slate_json_value: serde_json::Value = serde_json::to_value(&slate)
-        .map_err(|e| Error::GenericError(format!("Failed to serialize slate: {}", e)))?;
+    let mut slate_json_value = slate_to_json_value(context_id, &slate)?;
 
     // Fix block_header_version for MWCQT compatibility (use version 1 instead of 2).
     if let Some(version_info) = slate_json_value.get_mut("version_info") {
@@ -86,12 +96,11 @@ pub fn encode_slatepack_with_keys(
     // Convert back to slate object.
     let fixed_slate_json = serde_json::to_string(&slate_json_value)
         .map_err(|e| Error::GenericError(format!("Failed to serialize fixed slate: {}", e)))?;
-    slate = Slate::deserialize_upgrade_plain(&fixed_slate_json)?;
+    slate = Slate::deserialize_upgrade_plain(context_id, &fixed_slate_json)?;
     slate.compact_slate = true; // Ensure compact flag is still set.
     
-    // Create secp context.
-    let secp = Secp256k1::new();
-    
+    let secp = new_secp()?;
+
     let (sender_key, sender_secret_key, recipient_key) = if let Some(recipient_addr) = recipient_address {
         // For encrypted slatepacks, we require a real sender secret key from wallet.
         let sender_secret_key_ref = sender_secret
@@ -99,11 +108,8 @@ pub fn encode_slatepack_with_keys(
                 "Sender secret key is required for encrypted slatepacks. Please provide wallet context.".to_string()
             ))?;
 
-        // Create a new secret key from the bytes (since DalekSecretKey doesn't implement Clone).
-        let sender_secret_key = DalekSecretKey::from_bytes(&sender_secret_key_ref.to_bytes())
-            .map_err(|e| Error::GenericError(format!("Failed to create sender secret key: {:?}", e)))?;
-
-        let sender_public = DalekPublicKey::from(&sender_secret_key);
+        let sender_secret_key = sender_secret_key_ref.clone();
+        let sender_public = sender_secret_key.verifying_key();
 
         // Accept either a raw hex ed25519 public key (64 hex chars), or an MWCMQS-style
         // address where the left part before '@' encodes the public key as hex.
@@ -112,9 +118,8 @@ pub fn encode_slatepack_with_keys(
         (sender_public, sender_secret_key, Some(recipient_public))
     } else {
         // For unencrypted slatepacks, use dummy keys (this is acceptable for unencrypted).
-        let dummy_secret = DalekSecretKey::from_bytes(&[1u8; 32])
-            .map_err(|e| Error::GenericError(format!("Failed to create dummy key: {:?}", e)))?;
-        let dummy_sender = DalekPublicKey::from(&dummy_secret);
+        let dummy_secret = DalekSecretKey::from_bytes(&[1u8; 32]);
+        let dummy_sender = dummy_secret.verifying_key();
         
         (dummy_sender, dummy_secret, None)
     };
@@ -123,13 +128,13 @@ pub fn encode_slatepack_with_keys(
     let purpose = infer_slate_purpose(&slate);
 
     let armored = Slatepacker::encrypt_to_send(
+        context_id,
         slate,
         SlateVersion::SP,
         purpose,
         sender_key,
         recipient_key,
         &sender_secret_key,
-        false, // use_test_rng = false.
         &secp,
     )?;
     
@@ -171,7 +176,7 @@ fn infer_slate_purpose(slate: &Slate) -> SlatePurpose {
 fn parse_recipient_public_key(input: &str) -> Result<DalekPublicKey, Error> {
     // Case 1: raw hex pubkey
     let try_hex = |s: &str| -> Result<DalekPublicKey, Error> {
-        let bytes = mwc_util::from_hex(s).map_err(|e| Error::GenericError(format!(
+        let bytes = from_hex(s).map_err(|e| Error::GenericError(format!(
             "Failed to decode recipient public key hex: {}", e
         )))?;
         if bytes.len() != 32 {
@@ -180,7 +185,9 @@ fn parse_recipient_public_key(input: &str) -> Result<DalekPublicKey, Error> {
                 bytes.len()
             )));
         }
-        DalekPublicKey::from_bytes(&bytes)
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&bytes);
+        DalekPublicKey::from_bytes(&key)
             .map_err(|e| Error::GenericError(format!("Invalid recipient public key: {:?}", e)))
     };
 
@@ -222,29 +229,31 @@ pub fn decode_slatepack_with_wallet(
     slatepack_str: &str,
     wallet: Option<&Wallet>,
 ) -> Result<(String, Option<String>, Option<String>), Error> {
-    // Create secp context.
-    let secp = Secp256k1::new();
-    
+    let secp = new_secp()?;
+    let context_id = match wallet {
+        Some(wallet_inst) => wallet_context_id(wallet_inst)?,
+        None => default_context()?,
+    };
+
     // Try to determine if this is an encrypted slatepack by attempting to decode it.
     let slatepacker = if let Some(wallet_inst) = wallet {
         // For encrypted slatepacks, get the wallet's secret key.
         let secret_key = get_wallet_secret_key(wallet_inst)?;
-        
+
         Slatepacker::decrypt_slatepack(
+            context_id,
             slatepack_str.as_bytes(),
             &secret_key,
-            0, // height - use 0 for testing.  
             &secp,
         )?
     } else {
         // Try with dummy key first (for unencrypted slatepacks).
-        let dummy_secret = DalekSecretKey::from_bytes(&[1u8; 32])
-            .map_err(|e| Error::GenericError(format!("Failed to create dummy key: {:?}", e)))?;
-        
+        let dummy_secret = DalekSecretKey::from_bytes(&[1u8; 32]);
+
         match Slatepacker::decrypt_slatepack(
+            context_id,
             slatepack_str.as_bytes(),
             &dummy_secret,
-            0,
             &secp,
         ) {
             Ok(sp) => sp,
@@ -259,13 +268,13 @@ pub fn decode_slatepack_with_wallet(
     
     // Extract sender and recipient info before consuming slatepacker.
     let sender_info = slatepacker.get_sender()
-        .map(|key| mwc_util::to_hex(key.as_bytes())); // Convert public key to hex string.
+        .map(|key| to_hex(key.as_bytes())); // Convert public key to hex string.
     let recipient_info = slatepacker.get_recipient()
-        .map(|key| mwc_util::to_hex(key.as_bytes())); // Convert public key to hex string.
+        .map(|key| to_hex(key.as_bytes())); // Convert public key to hex string.
     
     // Extract the slate and convert to JSON.
     let slate = slatepacker.to_result_slate();
-    let slate_json = serde_json::to_string(&slate)
+    let slate_json = serde_json::to_string(&slate_to_json_value(context_id, &slate)?)
         .map_err(|e| Error::GenericError(format!("Failed to serialize slate to JSON: {}", e)))?;
     
     Ok((slate_json, sender_info, recipient_info))
@@ -294,11 +303,16 @@ pub fn encode_slatepack_with_wallet(
     recipient_address: Option<&str>,
     wallet: Option<&Wallet>,
 ) -> Result<String, Error> {
-    let sender_secret = if let Some(wallet_inst) = wallet {
-        Some(get_wallet_secret_key(wallet_inst)?)
-    } else {
-        None
-    };
-    
-    encode_slatepack_with_keys(slate_json, recipient_address, sender_secret.as_ref())
+    match wallet {
+        Some(wallet_inst) => {
+            let sender_secret = get_wallet_secret_key(wallet_inst)?;
+            encode_slatepack_in_context(
+                wallet_context_id(wallet_inst)?,
+                slate_json,
+                recipient_address,
+                Some(&sender_secret),
+            )
+        }
+        None => encode_slatepack_with_keys(slate_json, recipient_address, None),
+    }
 }
