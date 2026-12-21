@@ -31,6 +31,6 @@ concurrency:
 jobs:
   native:
     # Use the dnix release commit pinned in flake.nix and flake.lock.
-    uses: cypherstack/dnix/.github/workflows/native.yml@c716efca2ec9c89ee5fdaa5e2a4fc7fc708e9f27
+    uses: cypherstack/dnix/.github/workflows/native.yml@dd14d70b96c988f0b15327ad036b7286efe7240e
     with:
       macos-runner: xcode-27
