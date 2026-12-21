@@ -1,7 +1,7 @@
 ## Unreleased
 
-* Use dnix 0.1.0 from pub.dev and pin the native build and CI to the
-  matching release commit.
+* Update dnix to 0.1.1 and pin the native build and CI to the matching
+  release commit. CI runs one Nix build at a time on WSL2 to reduce disk use.
 * **Breaking change:** `Libmwc.startMwcMqsListener` is asynchronous and
   returns a `MwcMqsListenerStartResult` saying whether it started a listener,
   kept the wallet's running one, kept another wallet's, or deferred to the
