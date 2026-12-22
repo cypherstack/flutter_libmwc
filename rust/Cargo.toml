@@ -75,7 +75,7 @@ mwc-wagyu-model = { git = "https://github.com/cypherstack/wagyu-model" }
 mwc-web3 = { git = "https://github.com/cypherstack/rust-web3" }
 
 [patch."https://github.com/mwcproject/librustzcash"]
-mwc-zcash_primitives = { git = "https://github.com/cypherstack/librustzcash", subdir = "zcash_primitives" }
+mwc-zcash_primitives = { git = "https://github.com/cypherstack/librustzcash", branch = "mwc", subdir = "zcash_primitives" }
 
 [patch."https://github.com/mwcproject/mwc-node"]
 mwc_api = { git = "https://github.com/cypherstack/mwc-node", subdir = "api", tag = "5.3.7" }
